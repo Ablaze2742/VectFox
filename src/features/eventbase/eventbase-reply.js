@@ -144,8 +144,12 @@ export async function runEventBaseReplyStep(chat, settings, type) {
         isReply = true;
 
         // A memory pass still running in this chat holds the reply until it commits, with no time limit; Cancel stops the
-        // pass and the reply goes out with the last committed state. SillyTavern's Stop ends the wait and the reply.
-        if (await waitForRunningPass() === 'stopped') return;
+        // pass and the reply goes out with the last committed state. SillyTavern's Stop ends the wait and the reply, which
+        // then sends no prompt, so it is not marked for the meter: a mark left would be taken by the next generation's.
+        if (await waitForRunningPass() === 'stopped') {
+            isReply = false;
+            return;
+        }
 
         const minChatLength = settings.min_chat_length ?? 0;
         if (minChatLength > 0 && chat.length < minChatLength) {

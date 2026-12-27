@@ -195,6 +195,8 @@ export async function waitForRunningPass() {
  * @property {string} registryKey - The collection in use when the pass committed
  * @property {string} summary - The rolling summary, through summaryThrough
  * @property {string|null} summaryThrough - Source hash of the last message the summary covers, null before the first
+ * @property {number|null} [summaryThroughIndex] - Where that message stood in story order when the summary was written,
+ *   counted from 0; records written before it was kept have none
  * @property {string} recap - The recap block's text, built at the commit
  * @property {string} committedAt - ISO time
  * @property {number} messagesCommitted - How many messages the pass committed

@@ -269,6 +269,8 @@ describe('runEventBaseReplyStep with the master switch ON', () => {
         expect(mocks.applyGhosting).not.toHaveBeenCalled();
         expect(mocks.setTopBlock).not.toHaveBeenCalled();
         for (const tag of REPLY_STEP_TAGS) expect(valueOf(tag)).toBe('');
+        // A stopped generation sends no prompt, so it leaves no mark for the next generation's data to take.
+        expect(mocks.markReplyGeneration).not.toHaveBeenCalled();
     });
 
     it('marks a reply it handled for the meter that measures its prompt, once the step is over, and a generation it skipped not', async () => {

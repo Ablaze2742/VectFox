@@ -14,7 +14,7 @@ import { askWhichChatCollection, collectionInUse, useChatCollection } from './ev
 import { findEventBaseForkSource, forkEventBaseFromSource } from './eventbase-fork.js';
 import { getAutoSyncMarker, stampAutoSyncMarker } from './eventbase-store.js';
 
-/** Chats whose question the user turned down, by chat UUID: they are not asked again while the page stays loaded. */
+/** Chats whose question the user turned down, by chat UUID: not asked again until a chat is opened, or Resume. */
 const chatsDeclined = new Set();
 
 /**
@@ -119,7 +119,7 @@ export async function prepareChatForPass(settings) {
     return { isReady: true };
 }
 
-/** Forget the chats whose question was turned down, as when the user opens the AutoSync page's Resume. */
+/** Forget the chats whose question was turned down: a chat opened (src/index.js, CHAT_CHANGED), or the AutoSync page's Resume. */
 export function forgetDeclinedChats() {
     chatsDeclined.clear();
 }

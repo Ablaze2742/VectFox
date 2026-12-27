@@ -100,6 +100,28 @@ export function watermarkRange({ messageTokens, watermarkTokens, heldBackCount =
 }
 
 /**
+ * The first unread stretch of story messages from `startIndex` up to `endIndex`: from the first message the collection
+ * has not read to `endIndex`. A pass reads its windows from the collection's auto-sync start marker on, and only a run
+ * that is not auto-sync reads a window before it, so a pass reads the stretch before the marker this way first. A
+ * collection made before memory passes can hold unread messages there, as one whose auto-sync skipped a backlog or
+ * whose older window failed, and a commit cannot move the boundary past an unread message. Also what the notice of a
+ * boundary that did not move names.
+ *
+ * @param {object} chat
+ * @param {number} chat.startIndex - The first story message after the boundary, counted from 0
+ * @param {number} chat.endIndex - Where to stop looking, exclusive, counted from 0
+ * @param {(index: number) => boolean} chat.isStoryMessageRead - Whether the collection has read a story message
+ * @returns {{startFromMessage: number, endAtMessage: number}|null} The stretch, counted from 1 as a run takes it; null
+ *   when every message there is read
+ */
+export function unreadStretchOf({ startIndex, endIndex, isStoryMessageRead }) {
+    for (let index = Math.max(0, startIndex); index < endIndex; index++) {
+        if (!isStoryMessageRead(index)) return { startFromMessage: index + 1, endAtMessage: endIndex };
+    }
+    return null;
+}
+
+/**
  * Whether a pass starts now, and if not, why. A pass starts when the last reply's prompt reached the threshold, the
  * reply that crossed it has arrived, and there is at least one whole window to read before the watermark's tail.
  * `too-big` is the thrashing guard: a pass has committed, the prompt is still at the threshold, and the watermark

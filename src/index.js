@@ -26,7 +26,7 @@ import {
     setEventBaseWindowsForExport,
 } from './features/collections/index.js';
 import {
-    DEFAULT_ROLLING_SUMMARY_PROMPT, clearCachesForDeletedOrImportedCollection, followCollectionInUse, noticeBranchWithoutCollection,
+    DEFAULT_ROLLING_SUMMARY_PROMPT, clearCachesForDeletedOrImportedCollection, followCollectionInUse, forgetDeclinedChats, noticeBranchWithoutCollection,
     refreshWorldInfoEntryDepthCache, runAutoSync, runEventBaseReplyStep, setCompactionMeter, setEventBaseListeners, setMemoryCutWarning,
     windowsReadForExport,
 } from './features/eventbase/index.js';
@@ -716,6 +716,8 @@ jQuery(async () => {
     // reads cached state only and never calls the backend.
     eventSource.on(event_types.CHAT_CHANGED, () => {
         if (isVectFoxEnabled(settings)) log.lifecycle('VectFox: Chat changed, refreshing UI state');
+        // A chat whose first-pass question was turned down is asked again once it is opened again.
+        forgetDeclinedChats();
         refreshAutoSyncCheckbox(settings);
         // A branch opened with no collection of its own, while its parent uses auto-sync: a yellow toast says so.
         if (isVectFoxEnabled(settings)) noticeBranchWithoutCollection(settings);

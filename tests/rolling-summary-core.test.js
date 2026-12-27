@@ -50,9 +50,28 @@ describe('messagesAfterSummary', () => {
     const messages = ['a', 'b', 'c', 'd'];
     const hashOf = message => `h-${message}`;
 
-    it('gives the messages after the one the summary covers through', () => {
-        expect(messagesAfterSummary(messages, 'h-b', hashOf)).toEqual(['c', 'd']);
-        expect(messagesAfterSummary(messages, 'h-d', hashOf)).toEqual([]);
+    it('gives the messages after the one the summary covers through, looked for before the old boundary', () => {
+        expect(messagesAfterSummary(messages, 'h-b', hashOf, 4)).toEqual(['c', 'd']);
+        expect(messagesAfterSummary(messages, 'h-d', hashOf, 4)).toEqual([]);
+    });
+
+    describe('with a message the chat says twice', () => {
+        // Two identical messages by the same speaker hash the same, as a "Continue." said again does.
+        const twice = ['go', 'a', 'go', 'b', 'c'];
+
+        it('takes the one at the position the record kept, not the first with that hash', () => {
+            expect(messagesAfterSummary(twice, 'h-go', hashOf, 3, 2)).toEqual(['b', 'c']);
+        });
+
+        it('takes the nearest before the old boundary when the position no longer holds it, as after a deletion', () => {
+            expect(messagesAfterSummary(twice, 'h-go', hashOf, 3, 1)).toEqual(['b', 'c']);
+            expect(messagesAfterSummary(twice, 'h-go', hashOf, 3)).toEqual(['b', 'c']);
+        });
+
+        it('never takes one at or after the old boundary, which the summary cannot cover yet', () => {
+            expect(messagesAfterSummary(twice, 'h-go', hashOf, 2)).toEqual(['a', 'go', 'b', 'c']);
+            expect(messagesAfterSummary(twice, 'h-go', hashOf, 2, 2)).toEqual(['a', 'go', 'b', 'c']);
+        });
     });
 
     it('gives the messages from the fallback start when the summary covers none yet, or its last message is gone', () => {
@@ -70,7 +89,7 @@ describe('runSummaryCalls', () => {
         const onProgress = vi.fn();
         const result = await runSummaryCalls({ summary: 'S', summaryThrough: null, calls: [['a', 'b'], ['c']], callModel, hashOf, onProgress });
         expect(callModel.mock.calls.map(([call]) => call)).toEqual([{ summary: 'S', messages: ['a', 'b'] }, { summary: 'S+ab', messages: ['c'] }]);
-        expect(result).toEqual({ summary: 'S+ab+c', summaryThrough: 'h-c', isFailed: false, error: null });
+        expect(result).toEqual({ summary: 'S+ab+c', summaryThrough: 'h-c', throughMessage: 'c', isFailed: false, error: null });
         expect(onProgress.mock.calls).toEqual([[1, 2], [2, 2]]);
     });
 
@@ -80,7 +99,7 @@ describe('runSummaryCalls', () => {
             .mockResolvedValueOnce('first')
             .mockRejectedValueOnce(failure);
         const result = await runSummaryCalls({ summary: 'S', summaryThrough: 'h-0', calls: [['a'], ['b'], ['c']], callModel, hashOf });
-        expect(result).toEqual({ summary: 'first', summaryThrough: 'h-a', isFailed: true, error: failure });
+        expect(result).toEqual({ summary: 'first', summaryThrough: 'h-a', throughMessage: 'a', isFailed: true, error: failure });
         expect(callModel).toHaveBeenCalledTimes(2);
     });
 
@@ -100,6 +119,6 @@ describe('runSummaryCalls', () => {
 
     it('is done with no calls, the summary as it was', async () => {
         expect(await runSummaryCalls({ summary: 'S', summaryThrough: 'h-x', calls: [], callModel: vi.fn(), hashOf }))
-            .toEqual({ summary: 'S', summaryThrough: 'h-x', isFailed: false, error: null });
+            .toEqual({ summary: 'S', summaryThrough: 'h-x', throughMessage: null, isFailed: false, error: null });
     });
 });

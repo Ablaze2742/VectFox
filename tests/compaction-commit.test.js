@@ -60,8 +60,12 @@ beforeEach(() => {
     mocks.writePassRecord.mockReset().mockResolvedValue(true);
     mocks.forgetMeasurement.mockReset();
     mocks.buildSummarizerInjection.mockClear();
-    mocks.updateRollingSummary.mockReset().mockImplementation(async ({ summary, messages }) => ({
-        summary: `${summary}+${messages.length}`, summaryThrough: messages.length ? hashOf(messages.at(-1)) : null, isFailed: false, error: null,
+    mocks.updateRollingSummary.mockReset().mockImplementation(async ({ summary, summaryThrough, messages }) => ({
+        summary: `${summary}+${messages.length}`,
+        summaryThrough: messages.length ? hashOf(messages.at(-1)) : summaryThrough,
+        throughMessage: messages.at(-1) ?? null,
+        isFailed: false,
+        error: null,
     }));
 });
 
@@ -131,6 +135,37 @@ describe('commitPass', () => {
         expect(call.summary).toBe('before');
         expect(call.messages).toEqual(mocks.chat.slice(6, 10));
         expect(mocks.writePassRecord.mock.calls[0][1].summary).toBe('before+4');
+    });
+
+    it('keeps where the summary now ends, so the next pass finds it by its position', async () => {
+        openChat(12, 12);
+        mocks.findPassRecord.mockReturnValue({ chatIndex: 5, record: { summary: 'before', summaryThrough: hashOf(mocks.chat[5]), summaryThroughIndex: 5 } });
+        await commitPass({ settings: SETTINGS, collection: COLLECTION });
+        expect(mocks.writePassRecord.mock.calls[0][1]).toMatchObject({ summaryThrough: hashOf(mocks.chat[9]), summaryThroughIndex: 9 });
+    });
+
+    it('summarizes only this pass\'s messages when the message the summary ends on was said before too', async () => {
+        openChat(12, 12);
+        // Message 1 says what message 5 does, by the same speaker: they hash the same.
+        mocks.chat[1] = { ...mocks.chat[5] };
+        readFirst(12);
+        mocks.findPassRecord.mockReturnValue({ chatIndex: 5, record: { summary: 'before', summaryThrough: hashOf(mocks.chat[5]), summaryThroughIndex: 5 } });
+        await commitPass({ settings: SETTINGS, collection: COLLECTION });
+        expect(mocks.updateRollingSummary.mock.calls[0][0].messages).toEqual(mocks.chat.slice(6, 10));
+
+        // A record written before positions were kept finds it the same way, searching back from the old boundary.
+        mocks.updateRollingSummary.mockClear();
+        mocks.findPassRecord.mockReturnValue({ chatIndex: 5, record: { summary: 'before', summaryThrough: hashOf(mocks.chat[5]) } });
+        await commitPass({ settings: SETTINGS, collection: COLLECTION });
+        expect(mocks.updateRollingSummary.mock.calls[0][0].messages).toEqual(mocks.chat.slice(6, 10));
+    });
+
+    it('keeps the previous position when no summary call worked', async () => {
+        openChat(10, 10);
+        mocks.findPassRecord.mockReturnValue({ chatIndex: 3, record: { summary: 'kept', summaryThrough: hashOf(mocks.chat[3]), summaryThroughIndex: 3 } });
+        mocks.updateRollingSummary.mockResolvedValue({ summary: 'kept', summaryThrough: hashOf(mocks.chat[3]), throughMessage: null, isFailed: true, error: new Error('down') });
+        await commitPass({ settings: SETTINGS, collection: COLLECTION });
+        expect(mocks.writePassRecord.mock.calls[0][1]).toMatchObject({ summaryThrough: hashOf(mocks.chat[3]), summaryThroughIndex: 3 });
     });
 
     it('summarizes from the chat\'s start when the previous record has no summary yet', async () => {
@@ -209,7 +244,7 @@ describe('rebuildSummary', () => {
         const call = mocks.updateRollingSummary.mock.calls[0][0];
         expect(call).toMatchObject({ summary: '', summaryThrough: null, isProgressShown: true });
         expect(call.messages).toEqual(mocks.chat.slice(0, 6));
-        expect(mocks.writePassRecord).toHaveBeenCalledWith(message, { summary: '+6', summaryThrough: hashOf(mocks.chat[5]), recap: 'R' });
+        expect(mocks.writePassRecord).toHaveBeenCalledWith(message, { summary: '+6', summaryThrough: hashOf(mocks.chat[5]), summaryThroughIndex: 5, recap: 'R' });
     });
 
     it('says there is no record to rebuild into, and changes nothing when the calls fail', async () => {

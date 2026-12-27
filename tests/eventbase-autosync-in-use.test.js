@@ -18,6 +18,10 @@ const mocks = vi.hoisted(() => ({
     measurement: null,
     record: null,
     isPrepared: true,
+    marker: undefined,
+    unfinishedCount: 0,
+    // Whether the collection has read a message hash; every message, unless a test says otherwise.
+    isRead: () => true,
     runEventBaseIngestion: vi.fn(async () => ({ eventsExtracted: 0, windowsProcessed: 0, windowsSkipped: 0 })),
     commitPass: vi.fn(async () => ({ isCommitted: true, reason: 'committed', messagesCommitted: 7, isSummaryFailed: false })),
     showNoCollectionInUse: vi.fn(),
@@ -42,9 +46,14 @@ vi.mock('../src/features/eventbase/eventbase-chat-collections.js', () => ({
     collectionInUse: vi.fn(() => mocks.inUse),
     showNoCollectionInUse: mocks.showNoCollectionInUse,
 }));
-vi.mock('../src/features/eventbase/eventbase-store.js', () => ({ pauseCollectionAutoSync: mocks.pauseCollectionAutoSync }));
+vi.mock('../src/features/eventbase/eventbase-store.js', () => ({
+    pauseCollectionAutoSync: mocks.pauseCollectionAutoSync,
+    getAutoSyncMarker: vi.fn(() => mocks.marker),
+    messageReadCheckAsItStands: vi.fn(() => hash => mocks.isRead(hash)),
+}));
 vi.mock('../src/features/eventbase/eventbase-workflow.js', () => ({
-    EVENT_WINDOWS_UNREAD: 'event_windows_unread', runEventBaseIngestion: mocks.runEventBaseIngestion, countUnfinishedWindows: vi.fn(() => 0),
+    EVENT_WINDOWS_UNREAD: 'event_windows_unread', runEventBaseIngestion: mocks.runEventBaseIngestion,
+    countUnfinishedWindows: vi.fn(() => mocks.unfinishedCount),
     getAutoSyncWindowSize: vi.fn(() => 2), getChatAutoSyncStatus: vi.fn(), notifyUnfinishedWindows: vi.fn(),
 }));
 vi.mock('../src/features/eventbase/eventbase-pass-setup.js', () => ({ prepareChatForPass: mocks.prepareChatForPass }));
@@ -61,6 +70,7 @@ vi.mock('../src/features/eventbase/compaction.js', () => ({
 const { runAutoSync } = await import('../src/features/eventbase/eventbase-chat-sync.js');
 const { collectionInUse } = await import('../src/features/eventbase/eventbase-chat-collections.js');
 const { getChatUUID } = await import('../src/shared/collection-ids.js');
+const { sourceMessageHashes } = await import('../src/features/eventbase/eventbase-message-hash.js');
 
 const SETTINGS = { enabled: true, vector_backend: 'qdrant' };
 const collection = (registryKey, isAutoSyncPaused = false) => ({ registryKey, collectionId: registryKey.slice(7), isAutoSyncPaused, isLockedHere: false, isPaused: false });
@@ -73,6 +83,12 @@ const measured = fullness => ({ chatId: 'chat-1', promptTokens: fullness * 1000,
 /** A chat of `count` messages of 100 tokens each. */
 const heavyChat = count => Array.from({ length: count }, (_, index) => ({ mes: `${index}`.padEnd(100, '.') }));
 
+/** Make the collection read every message of the chat but those at the given indexes. */
+function leaveUnread(...indexes) {
+    const unread = new Set(indexes.flatMap(index => sourceMessageHashes(mocks.chat[index])));
+    mocks.isRead = hash => !unread.has(hash);
+}
+
 beforeEach(() => {
     vi.clearAllMocks();
     getChatUUID.mockReturnValue('uuid-1');
@@ -81,6 +97,9 @@ beforeEach(() => {
     mocks.measurement = measured(0.9);
     mocks.record = null;
     mocks.isPrepared = true;
+    mocks.marker = undefined;
+    mocks.unfinishedCount = 0;
+    mocks.isRead = () => true;
     mocks.runEventBaseIngestion.mockImplementation(async () => ({ eventsExtracted: 0, windowsProcessed: 0, windowsSkipped: 0 }));
     const inUse = { ...FIRST, isLockedHere: true };
     mocks.inUse = { collection: inUse, reason: null, collections: [inUse], lockedElsewhere: [] };
@@ -99,6 +118,85 @@ describe('the messages a pass reads', () => {
             setMessageSource(null);
         }
         expect(mocks.runEventBaseIngestion.mock.calls[0][0].messages).toEqual([...kept, ...heavyChat(8)]);
+    });
+});
+
+describe('unread messages a pass\'s own windows never reach', () => {
+    // A collection made before memory passes can hold unread messages before its auto-sync start marker, from which a
+    // pass's windows start; the boundary cannot move past an unread message, so the chat would never leave the prompt.
+    it('are read first, as a manual run reads them, from the first unread message to the marker, then the pass reads on', async () => {
+        mocks.marker = 5;
+        leaveUnread(2);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(mocks.runEventBaseIngestion).toHaveBeenCalledTimes(2);
+        const [catchUp, pass] = mocks.runEventBaseIngestion.mock.calls.map(([options]) => options);
+        expect(catchUp).toEqual(expect.objectContaining({
+            startFromMessage: 3, endAtMessage: 5, collectionIdOverride: 'vf_eventbase_first', windowSizeOverride: 2, windowOverlapOverride: 0,
+        }));
+        expect(catchUp.isAutoSync).toBeFalsy();
+        expect(pass).toEqual(expect.objectContaining({ isAutoSync: true, endAtMessage: 7 }));
+        expect(pass.startFromMessage).toBeUndefined();
+        expect(mocks.commitPass).toHaveBeenCalledTimes(1);
+    });
+
+    it('stop at where the pass ends, when the marker lies past it', async () => {
+        mocks.marker = 9;
+        leaveUnread(1);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(mocks.runEventBaseIngestion.mock.calls[0][0]).toEqual(expect.objectContaining({ startFromMessage: 2, endAtMessage: 7 }));
+    });
+
+    it('are not looked for when every message before the marker is read, or the collection has no marker', async () => {
+        mocks.marker = 5;
+        leaveUnread(6);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        mocks.marker = undefined;
+        leaveUnread(2);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(mocks.runEventBaseIngestion).toHaveBeenCalledTimes(2);
+        expect(mocks.runEventBaseIngestion.mock.calls.every(([options]) => options.isAutoSync === true)).toBe(true);
+    });
+
+    it('end the pass when their reading is cancelled: the pass reads nothing more and commits nothing', async () => {
+        mocks.marker = 5;
+        leaveUnread(2);
+        mocks.runEventBaseIngestion.mockImplementationOnce(async () => {
+            mocks.controller.abort();
+            return { eventsExtracted: 0, windowsProcessed: 0, windowsSkipped: 0 };
+        });
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(mocks.runEventBaseIngestion).toHaveBeenCalledTimes(1);
+        expect(mocks.commitPass).not.toHaveBeenCalled();
+    });
+});
+
+describe('a pass that could not move the boundary', () => {
+    const NOT_MOVED = { isCommitted: false, reason: 'not-moved', messagesCommitted: 0, isSummaryFailed: false };
+
+    it('says once a chat, in a yellow toast, which message is not read, until a pass commits', async () => {
+        // A chat of its own: what a chat was told is kept across passes.
+        getChatUUID.mockReturnValue('uuid-stuck-1');
+        leaveUnread(4);
+        mocks.commitPass.mockResolvedValue(NOT_MOVED);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(globalThis.toastr.warning).toHaveBeenCalledTimes(1);
+        expect(globalThis.toastr.warning.mock.calls[0][0]).toMatch(/^Message 5 is not read yet/);
+
+        mocks.commitPass.mockResolvedValueOnce({ isCommitted: true, reason: 'committed', messagesCommitted: 7, isSummaryFailed: false });
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(globalThis.toastr.warning).toHaveBeenCalledTimes(2);
+    });
+
+    it('says nothing more when the pass already said which windows it left undone, or every message it reached is read', async () => {
+        getChatUUID.mockReturnValue('uuid-stuck-2');
+        mocks.commitPass.mockResolvedValue(NOT_MOVED);
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        leaveUnread(4);
+        mocks.unfinishedCount = 1;
+        await runAutoSync(SETTINGS, 'MESSAGE_RECEIVED');
+        expect(globalThis.toastr.warning).not.toHaveBeenCalled();
     });
 });
 

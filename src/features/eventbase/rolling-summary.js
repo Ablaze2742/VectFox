@@ -31,11 +31,12 @@ function excerptOfCall(messages) {
  * @param {object[]} update.messages - The messages to add, in story order
  * @param {AbortSignal|null} [update.signal] - Stops the calls
  * @param {boolean} [update.isProgressShown] - Show the calls on the progress panel, as the pass shows its windows
- * @returns {Promise<{summary: string, summaryThrough: string|null, isFailed: boolean, error: Error|null}>}
+ * @returns {Promise<{summary: string, summaryThrough: string|null, throughMessage: object|null, isFailed: boolean, error: Error|null}>}
+ *   throughMessage: the last message the summary now covers, when a call of this update worked; null otherwise
  */
 export async function updateRollingSummary({ settings, summary, summaryThrough, messages, signal = null, isProgressShown = false }) {
     const withText = messages.filter(message => messageExcerptOf(message).text);
-    if (!withText.length) return { summary, summaryThrough, isFailed: false, error: null };
+    if (!withText.length) return { summary, summaryThrough, throughMessage: null, isFailed: false, error: null };
 
     const perCall = Math.max(1, Math.min(250, Math.floor(Number(settings.rolling_summary_messages_per_call)) || 40));
     const words = Math.max(25, Math.min(1000, Math.floor(Number(settings.rolling_summary_words)) || 200));

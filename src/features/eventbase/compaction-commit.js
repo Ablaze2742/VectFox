@@ -50,6 +50,22 @@ export function nextBoundaryOf(storyOrder, registryKey, previous) {
     return boundary;
 }
 
+/**
+ * Where the message a summary now covers through stands in story order, counted from 0, so the next pass finds it there
+ * rather than by its hash alone (messagesAfterSummary): two identical messages hash the same. The previous record's
+ * position when no summary call of this update worked, as the summary then covers what it did.
+ *
+ * @param {{messages: object[]}} storyOrder - The open chat in story order, as the summary read it
+ * @param {{throughMessage: object|null}} summary - updateRollingSummary's result
+ * @param {{record: {summaryThroughIndex?: number|null}}|null} previous - The record the chat had
+ * @returns {number|null}
+ */
+function throughIndexOf(storyOrder, summary, previous) {
+    if (!summary.throughMessage) return previous?.record.summaryThroughIndex ?? null;
+    const index = storyOrder.messages.indexOf(summary.throughMessage);
+    return index >= 0 ? index : null;
+}
+
 /** The recap a commit stores: the newest events with message-number labels (buildSummarizerInjection), '' with none. */
 async function buildRecap(settings) {
     const { text } = await buildSummarizerInjection(settings, collectionInUse(settings), null);
@@ -81,6 +97,7 @@ export async function commitPass({ settings, collection, signal = null, isProgre
     const previousThrough = previous?.record.summaryThrough ?? null;
     const summaryMessages = messagesAfterSummary(
         storyOrder.messages.slice(0, boundary.storyEnd), previousThrough, summaryHashOf, previousThrough == null ? 0 : boundary.startStory,
+        previous?.record.summaryThroughIndex ?? null,
     );
     const summary = await updateRollingSummary({ settings, summary: previousSummary, summaryThrough: previousThrough, messages: summaryMessages, signal, isProgressShown });
     if (signal?.aborted) return none('stopped');
@@ -95,6 +112,7 @@ export async function commitPass({ settings, collection, signal = null, isProgre
         registryKey: collection.registryKey,
         summary: summary.summary,
         summaryThrough: summary.summaryThrough,
+        summaryThroughIndex: throughIndexOf(storyOrder, summary, previous),
         recap,
         committedAt: new Date().toISOString(),
         messagesCommitted,
@@ -139,6 +157,8 @@ export async function rebuildSummary(settings, collection, signal = null) {
     const messages = storyOrder.messages.slice(0, storyOrder.places[previous.chatIndex].end);
     const result = await updateRollingSummary({ settings, summary: '', summaryThrough: null, messages, signal, isProgressShown: true });
     if (result.isFailed) return { isRebuilt: false, reason: 'failed' };
-    const isWritten = await writePassRecord(previous.message, { ...previous.record, summary: result.summary, summaryThrough: result.summaryThrough });
+    const isWritten = await writePassRecord(previous.message, {
+        ...previous.record, summary: result.summary, summaryThrough: result.summaryThrough, summaryThroughIndex: throughIndexOf(storyOrder, result, null),
+    });
     return { isRebuilt: isWritten, reason: isWritten ? 'rebuilt' : 'no-record' };
 }

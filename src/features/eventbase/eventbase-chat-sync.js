@@ -17,11 +17,12 @@ import { isInvalidModelConfigError, notifyInvalidModel } from '../../shared/mode
 import { progressTracker } from '../../shared/progress-tracker.js';
 import { isBackendAvailable } from '../vector-backend/index.js';
 import { commitPass, rebuildRecap } from './compaction-commit.js';
-import { compactionPercentsOf, decidePass, describeTooBig, watermarkRange } from './compaction-core.js';
+import { compactionPercentsOf, decidePass, describeTooBig, unreadStretchOf, watermarkRange } from './compaction-core.js';
 import { findPassRecord, measurementOf, runTrackedPass } from './compaction.js';
 import { collectionInUse, showNoCollectionInUse } from './eventbase-chat-collections.js';
+import { isMessageKnown, sourceMessageHashes } from './eventbase-message-hash.js';
 import { prepareChatForPass } from './eventbase-pass-setup.js';
-import { pauseCollectionAutoSync } from './eventbase-store.js';
+import { getAutoSyncMarker, messageReadCheckAsItStands, pauseCollectionAutoSync } from './eventbase-store.js';
 import {
     EVENT_WINDOWS_UNREAD, countUnfinishedWindows, getAutoSyncWindowSize, getChatAutoSyncStatus, notifyUnfinishedWindows, runEventBaseIngestion,
 } from './eventbase-workflow.js';
@@ -35,6 +36,9 @@ const chatsToldOfTooBigPrompt = new Set();
 
 /** Chats already told that the rolling summary failed, until a summary succeeds. */
 const chatsToldOfSummaryFailure = new Set();
+
+/** Chats already told that a pass could not move the boundary past an unread message, until a pass commits. */
+const chatsToldOfStuckBoundary = new Set();
 
 /** The pass going on, which any pass asked for meanwhile joins, so two runs never read the chat at once. */
 let autoSyncRunGoingOn = null;
@@ -90,57 +94,135 @@ function pauseForInvalidModel(error, settings, uuid) {
 }
 
 /**
- * Read a pass's messages and commit it.
+ * Whether the collection has read each of a list of story messages, by its index in the list, as it stands now.
+ *
+ * @param {string} registryKey - The collection's registry key ("backend:id")
+ * @param {object[]} messages - The chat's story messages (storyMessages)
+ * @returns {(index: number) => boolean}
+ */
+function storyReadCheckOf(registryKey, messages) {
+    const isRead = messageReadCheckAsItStands(registryKey);
+    return index => isMessageKnown(sourceMessageHashes(messages[index]), isRead);
+}
+
+/**
+ * The unread messages a pass reads before its own windows: those between the boundary and the collection's auto-sync
+ * start marker, up to where the pass ends (unreadStretchOf). None for a chat with no collection yet, whose first pass
+ * starts its marker at the first message.
+ *
+ * @param {object|null} collection - The collection in use
+ * @param {number} startIndex - The first story message after the boundary, counted from 0
+ * @param {number} endAtMessage - The message the pass ends at, from 1
+ * @returns {{startFromMessage: number, endAtMessage: number}|null}
+ */
+function stretchBeforeMarkerOf(collection, startIndex, endAtMessage) {
+    const marker = collection ? getAutoSyncMarker(collection.registryKey) : undefined;
+    if (typeof marker !== 'number' || marker <= startIndex) return null;
+    return unreadStretchOf({
+        startIndex,
+        endIndex: Math.min(marker, endAtMessage),
+        isStoryMessageRead: storyReadCheckOf(collection.registryKey, storyMessages()),
+    });
+}
+
+/**
+ * Run EventBase over the chat for a pass, with the errors a pass answers itself.
+ *
+ * @param {object} options - runEventBaseIngestion's
+ * @param {object} settings - VectFox settings
+ * @param {string} uuid - The chat's UUID
+ * @returns {Promise<object|null>} The run's result; null when the pass ends here
+ */
+async function ingestForPass(options, settings, uuid) {
+    try {
+        const result = await runEventBaseIngestion(options);
+        log.lifecycle(`[AutoSync] runEventBaseIngestion result: ${result.eventsExtracted} events from ${result.windowsProcessed} windows, ${result.windowsSkipped ?? 0} skipped`);
+        log.trace('[AutoSync] runEventBaseIngestion result:', result);
+        return result;
+    } catch (error) {
+        // The collection's events, which its record left windows to, could not be read: the next pass tries again.
+        if (error?.code === EVENT_WINDOWS_UNREAD) {
+            log.warn(`[AutoSync] ${error.message} The listing met: ${error.problem}`);
+            return null;
+        }
+        // Thrown on, the error would reach no one who can act, and every pass would fail again.
+        if (isInvalidModelConfigError(error)) {
+            pauseForInvalidModel(error, settings, uuid);
+            return null;
+        }
+        throw error;
+    }
+}
+
+/**
+ * Say once a chat that a pass read but could not move the boundary, naming the first unread message, as a commit that
+ * did not move is otherwise silent and the prompt would never shrink; forget it once a pass commits. Not when the
+ * pass's own run already said which windows it left undone, which is why.
+ *
+ * @param {string} uuid - The chat's UUID
+ * @param {object} commit - commitPass's result
+ * @param {{collection: object, startIndex: number, endAtMessage: number, hasToldOfUnfinished: boolean}} pass
+ */
+function noticeStuckBoundary(uuid, commit, { collection, startIndex, endAtMessage, hasToldOfUnfinished }) {
+    if (commit.isCommitted) {
+        chatsToldOfStuckBoundary.delete(uuid);
+        return;
+    }
+    if (commit.reason !== 'not-moved' || hasToldOfUnfinished || chatsToldOfStuckBoundary.has(uuid)) return;
+    const unread = unreadStretchOf({ startIndex, endIndex: endAtMessage, isStoryMessageRead: storyReadCheckOf(collection.registryKey, storyMessages()) });
+    if (!unread) return;
+    chatsToldOfStuckBoundary.add(uuid);
+    const text = `Message ${unread.startFromMessage} is not read yet, so VectFox cannot take it or the messages after it out of the prompt. `
+        + 'Run Vectorize Content for this chat to read it, or check the console log for why it was not read.';
+    log.warn(`[AutoSync] ${text}`);
+    globalThis.toastr?.warning(text, 'VectFox: memory pass', { timeOut: 20000, extendedTimeOut: 10000 });
+}
+
+/**
+ * Read a pass's messages and commit it. Unread messages before the collection's auto-sync start marker, which the pass's
+ * own windows never reach, are read first, as a manual run reads them: the boundary cannot move past an unread message.
  *
  * @param {object} pass
  * @param {object} pass.settings - VectFox settings
  * @param {string} pass.uuid - The chat's UUID
  * @param {object|null} pass.collection - The collection in use; none before the chat's first pass, which makes it
+ * @param {number} pass.startIndex - The first story message after the boundary, counted from 0
+ * @param {{startFromMessage: number, endAtMessage: number}|null} pass.stretchBeforeMarker - stretchBeforeMarkerOf's
  * @param {number} pass.endAtMessage - The message the pass ends at, from 1, in the window that holds it
  * @param {number} pass.windowSize
  * @param {AbortSignal} pass.signal - Stops the pass: its Cancel button, or the chat changing
  */
-async function readAndCommit({ settings, uuid, collection, endAtMessage, windowSize, signal }) {
-    let result;
-    try {
-        result = await runEventBaseIngestion({
-            messages: storyMessages(),
-            chatUUID: uuid,
-            settings,
-            isAutoSync: true,
-            // The collection in use, resolved above. Left to itself, ingestion builds the ID from the live character
-            // name, which in a group chat is whoever speaks this turn, so each speaker would get a collection of their
-            // own that nothing reading the collection in use ever sees (Doc/technical/collection_helper.md, collectionInUse).
-            collectionIdOverride: collection?.collectionId ?? null,
-            endAtMessage,
-            // A pass reads in Vectorize Content's window size, with no overlap.
-            windowSizeOverride: windowSize,
-            windowOverlapOverride: 0,
-            abortSignal: signal,
-        });
-    } catch (error) {
-        // The collection's events, which its record left windows to, could not be read: the next pass tries again.
-        if (error?.code === EVENT_WINDOWS_UNREAD) {
-            log.warn(`[AutoSync] ${error.message} The listing met: ${error.problem}`);
-            return;
-        }
-        // Thrown on, the error would reach no one who can act, and every pass would fail again.
-        if (isInvalidModelConfigError(error)) {
-            pauseForInvalidModel(error, settings, uuid);
-            return;
-        }
-        throw error;
+async function readAndCommit({ settings, uuid, collection, startIndex, stretchBeforeMarker, endAtMessage, windowSize, signal }) {
+    const runOptions = {
+        messages: storyMessages(),
+        chatUUID: uuid,
+        settings,
+        // The collection in use, resolved above. Left to itself, ingestion builds the ID from the live character
+        // name, which in a group chat is whoever speaks this turn, so each speaker would get a collection of their
+        // own that nothing reading the collection in use ever sees (Doc/technical/collection_helper.md, collectionInUse).
+        collectionIdOverride: collection?.collectionId ?? null,
+        // A pass reads in Vectorize Content's window size, with no overlap.
+        windowSizeOverride: windowSize,
+        windowOverlapOverride: 0,
+        abortSignal: signal,
+    };
+    const results = [];
+    if (stretchBeforeMarker) {
+        log.lifecycle(`[AutoSync] Reading messages ${stretchBeforeMarker.startFromMessage}–${stretchBeforeMarker.endAtMessage} first: unread, and before the auto-sync start marker`);
+        const caughtUp = await ingestForPass({ ...runOptions, ...stretchBeforeMarker, progressTitle: 'Reading older unread messages' }, settings, uuid);
+        if (!caughtUp || signal.aborted) return;
+        results.push(caughtUp);
     }
-    log.lifecycle(`[AutoSync] runEventBaseIngestion result: ${result.eventsExtracted} events from ${result.windowsProcessed} windows, ${result.windowsSkipped ?? 0} skipped`);
-    log.trace('[AutoSync] runEventBaseIngestion result:', result);
+    const result = await ingestForPass({ ...runOptions, isAutoSync: true, endAtMessage }, settings, uuid);
+    if (!result || signal.aborted) return;
+    results.push(result);
 
-    if (signal.aborted) return;
-
-    if (countUnfinishedWindows(result) === 0) {
+    const unfinished = results.find(run => countUnfinishedWindows(run) > 0);
+    if (!unfinished) {
         chatsWarnedOfUnfinishedWindows.delete(uuid);
     } else if (!chatsWarnedOfUnfinishedWindows.has(uuid)) {
         chatsWarnedOfUnfinishedWindows.add(uuid);
-        notifyUnfinishedWindows(result, 'The next pass sends them again.', { timeOut: 15000 });
+        notifyUnfinishedWindows(unfinished, 'The next pass sends them again.', { timeOut: 15000 });
     }
 
     const committing = collectionInUse(settings, { chatUUID: uuid }).collection;
@@ -148,6 +230,7 @@ async function readAndCommit({ settings, uuid, collection, endAtMessage, windowS
     try {
         const commit = await commitPass({ settings, collection: committing, signal, isProgressShown: settings.autosync_show_progress_modal === true });
         if (commit.isCommitted) noticeSummaryOutcome(uuid, commit.isSummaryFailed);
+        noticeStuckBoundary(uuid, commit, { collection: committing, startIndex, endAtMessage, hasToldOfUnfinished: Boolean(unfinished) });
     } catch (error) {
         if (isInvalidModelConfigError(error)) pauseForInvalidModel(error, settings, uuid);
         else log.error('[AutoSync] Committing the pass failed, so nothing it read is taken out of the prompt:', error);
@@ -231,8 +314,11 @@ async function synchronizeChat(settings, triggerEvent = null) {
 
     // The pass ends at the message just before the tail; its windows end at the one that holds it.
     const endAtMessage = startIndex + readCount;
-    await runTrackedPass({ chatId, firstMessage: startIndex + 1, lastMessage: endAtMessage }, signal =>
-        readAndCommit({ settings, uuid, collection, endAtMessage, windowSize, signal }));
+    // Unread messages before the auto-sync start marker are read first, as the pass's own windows never reach them.
+    const stretchBeforeMarker = stretchBeforeMarkerOf(collection, startIndex, endAtMessage);
+    const firstMessage = stretchBeforeMarker?.startFromMessage ?? startIndex + 1;
+    await runTrackedPass({ chatId, firstMessage, lastMessage: endAtMessage }, signal =>
+        readAndCommit({ settings, uuid, collection, startIndex, stretchBeforeMarker, endAtMessage, windowSize, signal }));
 }
 
 /**

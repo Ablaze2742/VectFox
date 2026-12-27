@@ -645,7 +645,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
                 } catch (err) {
                     // A window the run's end or the user's Stop cut off: expected, silent. The run's signal cancels
                     // the call itself; the user's Stop reaches no call, which runs on, its answer dropped here. A step
-                    // whose own failure ended the run is told with the run's end (runAutoSyncBeforeReply).
+                    // whose own failure ended the run is told with the run's end.
                     if (abortSignal?.aborted) {
                         log.verbose(`[EventBase] Window ${wIdx}: ${run ? 'cut off as auto-sync before the reply ended' : 'request aborted by user'}`);
                         return { skipped: true };
