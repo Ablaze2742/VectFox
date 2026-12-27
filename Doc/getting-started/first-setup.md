@@ -63,11 +63,11 @@ You HAVE to do this once, to build the chat's first database. A progress panel s
 
 ## 4. Keep it in sync
 
-On the **AutoSync** page, turn on **Auto-sync this chat**, and VectFox reads each new turn as you play. **Turns** sets how many turns go into each read.  Turn on Summarizer and then turn on Ghosting.  The default setting should serve you well.
+Nothing to turn on here. VectFox reads your chat in **memory passes**: once a reply's prompt reaches 75% of SillyTavern's room (**Context Size** less **Response length**), a pass reads the oldest messages, updates a rolling summary and a recap of the newest events, and takes what it read out of the prompt. Until then the chat goes out word for word. The **AutoSync** page shows where the chat stands, and **Pass threshold** and **Unread messages after a pass** are its 2 numbers. The defaults should serve you well. [Recent memory and memory passes](../features/recent-memory.md).
 
-![Summarizer Injection and Ghosting on the AutoSync page](../../image/recent-memory.webp)
+![Memory passes on the AutoSync page](../../image/recent-memory.webp)
 
-If you want to keep it off, and press **Sync chat** on the **Action** page whenever you want to catch up by hand.  However, I highly recommend you keep auto sync , summarizer and ghosting on.
+If a pass can't run, because the provider rejected the EventBase model, the page says so and shows **Resume**. Press **Sync chat** on the **Action** page to catch up by hand whenever you want.
 
 ## Then turn on what you want
 
@@ -76,7 +76,6 @@ Each of these is optional, and each one has its own page:
 - **StoryArc**, on the **StoryArc** page: turn on **Enable StoryArc mode**, pick a link model, and press **Regenerate links** once for a chat you already have. [StoryArc](../features/story-arc.md).   (It allows Vectfox to hand you back a complete event chain on memory recall)
 - **LoreBase**, on the **WorldInfo** page: set up the **LoreBase model** card, press **Choose entries**, and turn on **Use LoreBase**. [LoreBase](../features/lorebase.md).   (It allows Vectfox to inject your lorebook entry based on current story status)
 - **Entity-Lore**, on the **WorldInfo** page's **Entity-Lore** tab, once StoryArc and LoreBase both run. [Entity-Lore](../features/entity-lore.md).  (It allows Vectfox to automatically create lorebook entry for new NPC)
-- **Summarizer Injection** and **Ghosting**, on the **AutoSync** page. [Recent memory and ghosting](../features/recent-memory.md).  (Unless you have a reason, always enable this)
 - **Agent Mode**, on the **AgentMode** page, once everything else works. Leave its **Provider** on **Same as EventBase model**, and the planner runs on the same cheap, fast model as your events. [The search](../features/search.md#agent-mode).  (If you have StoryArc turned on, you don't need to enable this one, StoryArc is a step up version.)
 
 ## Example on different vendor setup

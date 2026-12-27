@@ -35,7 +35,7 @@ import {
     packTimelineSortKey,
     truncateCodePoints,
 } from './eventbase-schema.js';
-import { cleanText } from '../text-cleaning/index.js';
+import { cleanText, stripReasoningBlocks } from '../text-cleaning/index.js';
 import { chineseLanguageNameFor, isCjkLanguageText, shouldGiveStoryLanguageNotice, STORY_LANGUAGE_NOTICE } from './prompts-i18n.js';
 import { readStoryLanguage } from './story-language.js';
 import { hashSourceMessage } from './eventbase-message-hash.js';
@@ -321,6 +321,40 @@ function _callOfChosenProvider(settings) {
 }
 
 /**
+ * Send one prompt to the EventBase model and give back its reply as text: the plain call under extraction, for the
+ * rolling summary of a memory pass. It waits its turn in the extraction call queue, so it never runs beside an extraction
+ * call on a server that takes one request at a time, and its reply has the model's reasoning stripped, as an extraction's
+ * does. It leaves out everything extraction-specific, the event parsing among it.
+ *
+ * @param {string} prompt
+ * @param {object} settings - VectFox settings
+ * @param {{maxTokens?: number, signal?: AbortSignal|null}} [options] - maxTokens: the reply's length in tokens; 0 or none
+ *   keeps the EventBase model's Max output tokens
+ * @returns {Promise<string>}
+ * @throws {EventBaseFatalError|EventBaseExtractionError} As an extraction call does
+ */
+export async function callEventBaseModel(prompt, settings, { maxTokens = 0, signal = null } = {}) {
+    const callSettings = maxTokens > 0 ? { ...settings, eventbase_max_tokens: maxTokens } : settings;
+    const callProvider = _callOfChosenProvider(settings);
+    const reply = await extractionCallQueue(settings).run(() => callProvider(prompt, callSettings, 0, signal), { signal });
+    return stripReasoningBlocks(String(reply)).trim();
+}
+
+/**
+ * A chat message as the model reads it in an excerpt: its speaker's name, then its text as Text Cleaning leaves it.
+ * Extraction writes each message so, and so does the rolling summary.
+ *
+ * @param {object} message
+ * @returns {{speaker: string, text: string}}
+ */
+export function messageExcerptOf(message) {
+    return {
+        speaker: message.name || (message.is_user ? 'User' : 'Assistant'),
+        text: cleanText(String(message.mes || '')).trim(),
+    };
+}
+
+/**
  * The EventBase model's Test connection (Core page): the connection test message sent through an extraction's own
  * call for the chosen provider, its checks and messages included, with room and time for that one reply.
  *
@@ -397,8 +431,7 @@ export async function extractEvents({ messages, windowStart, windowEnd, settings
     // Build excerpt text from messages
     let _reasoningMsgs = 0; // diagnostic: how many messages contributed a reasoning block
     const excerptLines = messages.map((m, mi) => {
-        const speaker = m.name || (m.is_user ? 'User' : 'Assistant');
-        const text = cleanText(String(m.mes || '')).trim();
+        const { speaker, text } = messageExcerptOf(m);
         // Date/time/location fallback for chats whose narrative has no inline date:
         // append a capped, fenced reasoning block. The prompt's Rule 4 instructs the
         // model to read it ONLY for DateTime/scene_time/locations, never as a source

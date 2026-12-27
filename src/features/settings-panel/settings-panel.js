@@ -10,10 +10,8 @@
  */
 
 import { saveSettingsDebounced, extension_settings } from '../../sillytavern/settings.js';
-import { getCurrentChatId } from '../../sillytavern/chat.js';
 import { eventSource, event_types } from '../../sillytavern/events.js';
 import { getRequestHeaders } from '../../sillytavern/requests.js';
-import { storyMessages } from '../../shared/chat-messages.js';
 import { clearKeyBox, OPENROUTER_KEY_BOX, QDRANT_KEY_BOX, VLLM_KEY_BOX, wireKeyBox } from './api-key-boxes.js';
 import {
     getOpenRouterApiKey,
@@ -23,7 +21,7 @@ import {
 import { resetBackendHealth } from '../vector-backend/index.js';
 import { isVectFoxEnabled } from '../../shared/feature-gate.js';
 import {
-    describeStoryLinkPass, hideStoryArcPage, linkEstimateText, linkParallelCallsOf, linkPassChoices, openContentVectorizer, readStoryLinkCoverage, runStoryLinkPass,
+    DEFAULT_ROLLING_SUMMARY_PROMPT, MIN_THRESHOLD_GAP_PERCENT, collectionInUse, compactionPercentsOf, describeStoryLinkPass, hideStoryArcPage, linkEstimateText, linkParallelCallsOf, linkPassChoices, readStoryLinkCoverage, rebuildSummary, runStoryLinkPass,
     showNoCollectionInUse, showStoryArcPage, storyArcPageMarkup, storyLinkPill, storyLinkStatusMarkup, wireStoryArcPage,
 } from '../eventbase/index.js';
 import { getHealthPillHtml, refreshHealthPill } from '../diagnostics/index.js';
@@ -208,77 +206,22 @@ async function _runStoryLinkButton(settings) {
 }
 
 /**
- * Offer to fork a branch or checkpoint chat's EventBase from its parent, for the
- * auto-sync enable flow when the chat has no collection of its own yet.
+ * Paint the AutoSync page for the open chat: the collection in use here, the status of its passes and the Resume row
+ * that shows while the provider's rejection has paused them. Pure UI mirror: it changes no setting and no lock.
+ * (Its name is from before the page had a switch.)
  *
- * @param {object} settings
- * @returns {Promise<'forked'|'vectorize'|'cancel'>}
- *   'forked' — this chat now has its own collection; continue enabling.
- *   'vectorize' — no parent to fork from, or the user chose to start over.
- *   'cancel' — the user closed the popup, stopped the fork, or it failed.
+ * @param {object} settings - VectFox settings
  */
-async function _offerEventBaseFork(settings) {
-    const { findEventBaseForkSource, forkEventBaseFromSource } = await import('../eventbase/index.js');
-
-    let found;
-    try {
-        found = await findEventBaseForkSource(settings);
-    } catch (err) {
-        log.error('[AutoSync][fork] looking for a parent EventBase failed:', err);
-        toastr.error(err?.message || String(err), 'Could not check for a parent chat');
-        return 'cancel';
-    }
-    // Collections holding this branch's history, none in use in its parent chat: never read (D18), and said in red.
-    if (found.problem) {
-        log.warn(`[AutoSync][fork] ${found.problem}`);
-        toastr.error(found.problem, 'EventBase', { timeOut: 15000, extendedTimeOut: 10000 });
-        return 'cancel';
-    }
-    const { source } = found;
-    if (!source) return 'vectorize';
-
-    const remainingCount = Math.max(0, source.chatMessageCount - source.sharedPrefixLength);
-    const { choicePopup } = await import('../../sillytavern/popup.js');
-    const choice = await choicePopup([
-        { icon: 'fa-code-branch', text: 'This chat is a branch or checkpoint.' },
-        { text: 'Messages it shares with its parent:', name: String(source.sharedPrefixLength) },
-        { text: "The parent's EventBase:", name: source.collectionId },
-        { text: "Fork from parent copies the events for those messages into this chat's own EventBase, with no LLM calls and no embedding." },
-        ...(remainingCount > 0 ? [{ text: 'Messages after them, still to read:', name: String(remainingCount) }] : []),
-        { text: "If the parent's EventBase is locked to this chat, it is unlocked, as its later events belong to the parent's story." },
-        { text: "Vectorize from scratch reads this chat's whole history again." },
-    ], { choices: [{ text: 'Fork from parent', value: 'fork' }, { text: 'Vectorize from scratch', value: 'vectorize' }] });
-
-    if (choice === 'vectorize') return 'vectorize';
-    if (choice !== 'fork') return 'cancel';
-
-    try {
-        const result = await forkEventBaseFromSource(settings, source);
-        log.lifecycle(`[AutoSync][fork] copied ${result.eventCount} events from the parent chat`);
-        return 'forked';
-    } catch (err) {
-        if (err?.name === 'AbortError') {
-            log.lifecycle('[AutoSync][fork] stopped by the user');
-            return 'cancel';
-        }
-        log.error('[AutoSync][fork] fork failed:', err);
-        toastr.error(err?.message || String(err), 'EventBase fork failed');
-        return 'cancel';
-    }
-}
-
 export async function refreshAutoSyncCheckbox(settings) {
-    const $checkbox = $('#VectFox_autosync_enabled');
     const $status = $('#VectFox_autosync_status');
+    const $paused = $('#VectFox_autosync_paused');
 
-    const { branchParentChatId, chatOwnCollections, getChatAutoSyncStatus } = await import('../eventbase/index.js');
+    const { branchParentChatId, chatOwnCollections, getChatPassStatus } = await import('../eventbase/index.js');
 
-    // While VectFox is disabled this refresh only reads cached state: no backend call,
-    // no diagnostics. It still runs so the checkbox matches the current chat — the
-    // Summarizer Injection toggle reads it. The master switch refreshes again when
-    // VectFox is turned back on.
+    // While VectFox is disabled this refresh only reads cached state: no backend call, no diagnostics. It still runs so
+    // the page matches the current chat. The master switch refreshes again when VectFox is turned back on.
     const isVectFoxOn = isVectFoxEnabled(settings);
-    const status = await getChatAutoSyncStatus(settings, { shouldProbeBackend: isVectFoxOn });
+    const status = await getChatPassStatus(settings, { shouldProbeBackend: isVectFoxOn });
     // Collection in use here, over the chat's own collections (§1.2 of vectfox-multi-collection-per-chat.md), the one in
     // use chosen as the route gives it: a status with a collection in use carries its registry key.
     $('#VectFox_autosync_collection').html(autoSyncCollectionMarkup(
@@ -286,22 +229,18 @@ export async function refreshAutoSyncCheckbox(settings) {
         status.registryKey ?? null,
     ));
 
-    // No chat, a chat with no EventBase collection yet, or one with none of its collections locked to it: nothing
-    // auto-sync could run on. A branch or a checkpoint with none says it is one, as it never uses its parent's.
+    // No chat, a chat with no EventBase collection yet, or one with none of its collections locked to it: nothing a
+    // pass could run on. A branch or a checkpoint with none says it is one, as it never uses its parent's.
     if (status.state === 'no-chat' || status.state === 'no-collection' || status.state === 'none-locked') {
-        $checkbox.prop('checked', false);
+        $paused.hide();
         const branchOf = status.state === 'no-collection' ? branchParentChatId() : null;
         $status.html(autoSyncStatusMarkup({ state: status.state, isVectFoxOn, noneInUseText: status.noneInUseText, branchOf }));
         return;
     }
 
-    // The chat's collection in use (collectionInUse, through getChatAutoSyncStatus): the switch shows its auto-sync.
-    const isOnForChat = status.isAutoSyncOn;
-    $checkbox.prop('checked', isOnForChat);
-
     // How far vectorization reaches (getChatAutoSyncStatus's readMessageCount): the live tip, kept current by the
-    // ingestion loop, before the marker, which stays where auto-sync was turned on and stands in only while the tip
-    // cache is empty and the probe found no events.
+    // ingestion loop, before the marker, which stays where the collection was first read and stands in only while the
+    // tip cache is empty and the probe found no events.
     const vectorizedCount = status.readMessageCount;
     // Settle/commit lag: when fully synced, the active last turn is held back (it is already in
     // live context), so vectorization can sit one turn behind the chat without being a backlog.
@@ -309,14 +248,18 @@ export async function refreshAutoSyncCheckbox(settings) {
     const settleGap = (typeof status.chatMessageCount === 'number' && vectorizedCount !== null)
         ? status.chatMessageCount - vectorizedCount
         : 0;
+    $paused.toggle(isVectFoxOn && status.isAutoSyncPaused === true);
     $status.html(autoSyncStatusMarkup({
         state: status.state,
         isVectFoxOn,
-        isOnForChat,
+        isAutoSyncPaused: status.isAutoSyncPaused,
         chatMessageCount: typeof status.chatMessageCount === 'number' ? status.chatMessageCount : null,
         vectorizedCount,
         isLatestTurnSettling: isVectFoxOn && status.state === 'fully-vectorized' && settleGap > 0,
         unfinishedWindowCount: status.unfinishedWindowCount,
+        lastFullness: status.lastFullness,
+        thresholdPercent: compactionPercentsOf(settings).thresholdPercent,
+        lastPassMessageCount: status.lastPassMessageCount,
     }));
 }
 
@@ -338,214 +281,21 @@ function bindSettingsEvents(settings, callbacks) {
     // The Action page: the master switch, its tools, the debug switches and the danger zone.
     wireActionPage(settings, { refreshAutoSyncCheckbox, runNetworkStartup: callbacks.runNetworkStartup });
 
-    /**
-     * Chat id whose auto-sync the user asked to turn on, but which had no
-     * collection yet — so they were sent to Vectorize Content first. Consumed
-     * when that vectorization succeeds, cleared if they close the panel instead.
-     *
-     * Needed because the redirect is where the user's intent would otherwise be
-     * lost: they turned the switch on, got taken somewhere else, finished the work
-     * the switch required, and came back to it still off.
-     *
-     * Chat-scoped so an intent from one chat can never enable auto-sync on
-     * another; null when nothing is pending.
-     * @type {string|null}
-     */
-    let _autoSyncEnableAwaitingVectorizeForChat = null;
-
-    /**
-     * Turn Summarizer Injection off, because auto-sync — its data source — is not
-     * running. Without auto-sync the collection stops tracking the chat, so
-     * "the most recent N events" silently becomes some older N: the injection
-     * keeps firing and feeds the model information that is simply wrong. Off is
-     * the only safe state.
-     *
-     * Called from every path that leaves auto-sync off, including the two that
-     * refuse to turn it on (no chat / no collection), which return early before
-     * the off branch of the auto-sync switch.
-     *
-     * @param {string} reason - why auto-sync is off, for the console
-     */
-    const _disableSummarizerInjectionBecauseAutoSyncIsOff = (reason) => {
-        if (!settings.summarizer_injection_enabled) return;
-        settings.summarizer_injection_enabled = false;
-        Object.assign(extension_settings.vectfox, settings);
-        saveSettingsDebounced();
-        $('#VectFox_summarizer_injection_enabled').prop('checked', false);
-        _applySummarizerLock();
-        log.lifecycle(`[AutoSync] Summarizer Injection turned off: ${reason}`);
-    };
-
-    // Auto-sync on or off for the open chat's collection.
+    // Collection in use here: the one the passes read and write in this chat.
     bindCollectionInUse(settings, refreshAutoSyncCheckbox);
 
-    // Initial state is set by refreshAutoSyncCheckbox() after chat loads
-    $('#VectFox_autosync_enabled')
-        .on('input', async function() {
-            const enabling = $(this).prop('checked');
-            const $checkbox = $(this);
-
-            const { askWhichChatCollection, getChatAutoSyncStatus, useChatCollection } = await import('../eventbase/index.js');
-            const { setCollectionAutoSync } = await import('../collections/index.js');
-            let status = await getChatAutoSyncStatus(settings);
-            const chatId = getCurrentChatId();
-            log.verbose(`[AutoSync][checkbox] ${enabling ? 'CHECK' : 'UNCHECK'} → status.state=${status.state}, chatId=${chatId || '(none)'}, collection=${status.registryKey || status.collectionId || '(none)'}`);
-
-            if (status.state === 'no-chat') {
-                toastr.warning('Open a chat first before enabling auto-sync');
-                $checkbox.prop('checked', false);
-                _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-                await refreshAutoSyncCheckbox(settings);
-                return;
-            }
-
-            if (enabling) {
-                if (status.state === 'none-locked') {
-                    // The chat has collections, none locked to it: ask which one auto-sync writes.
-                    if (!await askWhichChatCollection(settings)) {
-                        $checkbox.prop('checked', false);
-                        _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-                        await refreshAutoSyncCheckbox(settings);
-                        return;
-                    }
-                    status = await getChatAutoSyncStatus(settings);
-                }
-                if (status.state === 'no-collection') {
-                    // A branch or checkpoint can take its parent's events instead of
-                    // re-extracting the shared history.
-                    const forkChoice = await _offerEventBaseFork(settings);
-                    if (forkChoice === 'cancel') {
-                        $checkbox.prop('checked', false);
-                        _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-                        await refreshAutoSyncCheckbox(settings);
-                        return;
-                    }
-                    if (forkChoice === 'forked') {
-                        status = await getChatAutoSyncStatus(settings);
-                        log.verbose(`[AutoSync][checkbox] forked → status.state=${status.state}, collection=${status.registryKey || status.collectionId || '(none)'}`);
-                        if (status.state === 'no-collection') {
-                            log.error('[AutoSync][checkbox] fork finished but collectionInUse still finds no collection of this chat');
-                            toastr.error('The forked EventBase is not recognized as this chat\'s collection. Check the console log.', 'Auto-sync not enabled');
-                            $checkbox.prop('checked', false);
-                            _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-                            await refreshAutoSyncCheckbox(settings);
-                            return;
-                        }
-                    }
-                }
-                if (status.state === 'no-collection') {
-                    // No collection for this chat yet — send the user to vectorize first.
-                    log.lifecycle('[AutoSync][checkbox] state=no-collection → redirecting to Vectorize Content (collectionInUse found no collection of this chat on this backend)');
-                    $checkbox.prop('checked', false);
-                    toastr.info('Vectorize your chat history first — auto-sync will turn on when it finishes');
-                    _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync, which needs a vectorized chat');
-                    // Remember the intent across the redirect so a finished
-                    // vectorization resumes the enable the user actually asked for.
-                    _autoSyncEnableAwaitingVectorizeForChat = chatId;
-                    openContentVectorizer();
-                    return;
-                }
-                // Collection exists (partial or fully-vectorized).
-                // Use registry-key form ("backend:id") so metadata writes land in the
-                // same bucket as the loader/import path.
-                const lockKey = status.registryKey || status.collectionId;
-
-                // --- Backlog catch-up gate ---
-                // Auto-sync backfills the whole gap (tip → now) on its next trigger —
-                // for a large gap that's a surprise burst of LLM calls. So for a big
-                // gap, confirm first: run the catch-up now (with progress) or skip it
-                // ("just keep up from here"). Small gaps catch up silently as before.
-                // See InternalProject/Vectfox/plans/executed/autosync-backlog-catchup-on-enable.md.
-                let markerFloorOverride; // undefined → smart placement (catch up to tip)
-                try {
-                    const { FAR_BEHIND_WINDOW_COUNT, countWindowsBehind, getAutoSyncWindowSize, getVectorizationTip } = await import('../eventbase/index.js');
-                    const chatMsgCount = typeof status.chatMessageCount === 'number'
-                        ? status.chatMessageCount
-                        : storyMessages().length;
-                    const tip = getVectorizationTip(lockKey) ?? 0;
-                    const windowSize = Math.max(1, getAutoSyncWindowSize(settings));
-                    // Clamp the backlog to the commit boundary — the active last turn is
-                    // held back by the settle-lag and settles on its own, so it isn't
-                    // "pending backlog". See InternalProject/Vectfox/plans/executed/autosync-settle-lag.md.
-                    const boundary = typeof status.commitBoundary === 'number' ? status.commitBoundary : chatMsgCount;
-                    const pendingMsgs = Math.max(0, boundary - tip);
-                    const pendingWindows = countWindowsBehind(boundary, tip, windowSize);
-
-                    if (pendingWindows >= FAR_BEHIND_WINDOW_COUNT) {
-                        const { choicePopup } = await import('../../sillytavern/popup.js');
-                        const choice = await choicePopup([
-                            { icon: 'fa-clock-rotate-left', text: 'Messages not vectorized yet:', name: String(pendingMsgs) },
-                            { text: 'Extraction calls, about:', name: String(pendingWindows) },
-                            { text: 'Catch up now reads them with a progress bar you can stop. Keep up from here skips them. Cancel leaves auto-sync off.' },
-                        ], { choices: [{ text: 'Catch up now', value: 'catch-up' }, { text: 'Keep up from here', value: 'keep-up' }] });
-                        if (choice === 'catch-up') {
-                            // Run the backfill now with the progress panel. Resolves at
-                            // extraction completion; the marker then lands at the
-                            // freshly-advanced tip (smart placement below).
-                            const { backfillCurrentChatWithProgress } = await import('../eventbase/index.js');
-                            await backfillCurrentChatWithProgress();
-                        } else if (choice === 'keep-up') {
-                            // Keep up from here — skip the backlog (floor the marker at "now").
-                            markerFloorOverride = 'chatLength';
-                        } else {
-                            // Cancel or Escape — abort enabling entirely.
-                            $checkbox.prop('checked', false);
-                            _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-                            await refreshAutoSyncCheckbox(settings);
-                            return;
-                        }
-                    }
-                } catch (err) {
-                    log.warn('[VectFox] auto-sync backlog gate failed (continuing with default placement):', err?.message || err);
-                }
-
-                // In use in this chat, the chat's other collections unlocked there, and enabled (every non-revert path).
-                useChatCollection(lockKey);
-                setCollectionAutoSync(lockKey, true);
-
-                // Stamp the collection's auto-sync start marker, so auto-sync reads
-                // no window starting before it, which may hold messages read before
-                // at another window size. See InternalProject/Vectfox/plans/executed/autosync-independent-window-and-last-n-injection.md §9.
-                // Smart placement: stamps at max(source_window_end)+1 when events
-                // exist (backfills the gap at the new window size), or at current
-                // chat length when collection is empty. markerFloorOverride='chatLength'
-                // forces from-now-on when the user chose "just keep up from here".
-                try {
-                    const { stampAutoSyncMarker } = await import('../eventbase/index.js');
-                    await stampAutoSyncMarker(lockKey, settings, markerFloorOverride ? { floor: markerFloorOverride } : {});
-                } catch (err) {
-                    log.warn('[VectFox] Failed to stamp auto-sync marker on enable:', err?.message || err);
-                }
-
-                log.lifecycle(`VectFox: Chat auto-sync ENABLED for ${lockKey} (state=${status.state})`);
-            } else {
-                // Reverse of the forward bind in the summarizer checkbox handler; the
-                // injection self-clears on its next (now-disabled) turn.
-                _disableSummarizerInjectionBecauseAutoSyncIsOff('needs auto-sync');
-
-                // Off clears ONLY the auto-sync flag, never the chat lock: the lock marks
-                // the collection active for this chat's retrieval too, and the user may
-                // have set it in the DB Browser. Unlocking is the DB Browser's job.
-                if (status.registryKey) {
-                    const lockKey = status.registryKey;
-                    setCollectionAutoSync(lockKey, false);
-
-                    // Clear the marker so re-enabling later re-computes a fresh one
-                    // against whatever collection state exists at that time.
-                    try {
-                        const { clearAutoSyncMarker } = await import('../eventbase/index.js');
-                        clearAutoSyncMarker(lockKey);
-                    } catch (err) {
-                        log.warn('[VectFox] Failed to clear auto-sync marker on disable:', err?.message || err);
-                    }
-
-                    log.lifecycle(`VectFox: Chat auto-sync DISABLED for ${lockKey}`);
-                }
-            }
-
-            await refreshAutoSyncCheckbox(settings);
-            document.dispatchEvent(new CustomEvent('vectfox:collections-updated'));
-        });
+    // Resume: the provider rejected the EventBase model and paused this chat's passes. Fixing the model comes first, in
+    // the ChatHistory page's connection; Resume lets the next full reply start a pass again.
+    $('#VectFox_autosync_resume').on('click', async () => {
+        const { collectionInUse, forgetDeclinedChats } = await import('../eventbase/index.js');
+        const { setCollectionAutoSyncPaused } = await import('../collections/index.js');
+        const collection = collectionInUse(settings).collection;
+        if (collection) setCollectionAutoSyncPaused(collection.registryKey, false);
+        forgetDeclinedChats();
+        log.lifecycle(`VectFox: passes resumed for ${collection?.registryKey ?? '(no collection)'}`);
+        await refreshAutoSyncCheckbox(settings);
+        document.dispatchEvent(new CustomEvent('vectfox:collections-updated'));
+    });
 
     // The EventBase model's Provider, and its profile rows: connection-rows.js.
     $('#VectFox_summarize_model')
@@ -1222,23 +972,21 @@ function bindSettingsEvents(settings, callbacks) {
     // Query depth (how many recent messages to include in search query)
     bindNumberSetting(settings, { id: 'VectFox_query_depth', key: 'query', initial: settings.query || 2, isInteger: true });
 
-    // Auto-sync window (AutoSync page), in turns. A new size re-stamps the auto-sync marker of the
-    // chat's collection, so auto-sync starts from the current tip instead of re-extracting the chat.
-    bindNumberSetting(settings, { id: 'VectFox_eventbase_autosync_window_turns', key: 'eventbase_autosync_window_turns', initial: settings.eventbase_autosync_window_turns ?? 1, isInteger: true });
-    let _stampedWindowTurns = settings.eventbase_autosync_window_turns ?? 1;
-    $('#VectFox_eventbase_autosync_window_turns').on('change', async () => {
-        if (settings.eventbase_autosync_window_turns === _stampedWindowTurns) return;
-        _stampedWindowTurns = settings.eventbase_autosync_window_turns;
-        try {
-            const { collectionInUse, stampAutoSyncMarker } = await import('../eventbase/index.js');
-            const { collection } = collectionInUse(extension_settings.vectfox);
-            if (collection) await stampAutoSyncMarker(collection.registryKey, extension_settings.vectfox);
-        } catch (err) {
-            log.warn('[VectFox] Failed to re-stamp marker on auto-sync window change:', err?.message || err);
-        }
-    });
+    // --- Memory passes (AutoSync page) ---
+    // Where a pass starts and how much stays unread after it, as shares of the room. The watermark is held at least
+    // MIN_THRESHOLD_GAP_PERCENT points under the threshold: a change that breaks it moves the watermark, at the box,
+    // as compactionPercentsOf holds it at read time too.
+    bindNumberSetting(settings, { id: 'VectFox_compaction_threshold_percent', key: 'compaction_threshold_percent', initial: settings.compaction_threshold_percent ?? 75, isInteger: true });
+    bindNumberSetting(settings, { id: 'VectFox_compaction_watermark_percent', key: 'compaction_watermark_percent', initial: settings.compaction_watermark_percent ?? 35, isInteger: true });
+    const _holdWatermarkUnderThreshold = () => {
+        const { thresholdPercent, watermarkPercent } = compactionPercentsOf(settings);
+        if (settings.compaction_watermark_percent === watermarkPercent) return;
+        $('#VectFox_compaction_watermark_percent').val(watermarkPercent).trigger('input');
+        log.verbose(`[Compaction] Watermark held at ${watermarkPercent}%, ${MIN_THRESHOLD_GAP_PERCENT} points under the ${thresholdPercent}% threshold`);
+    };
+    $('#VectFox_compaction_threshold_percent, #VectFox_compaction_watermark_percent').on('change', _holdWatermarkUnderThreshold);
 
-    // --- Summarizer Injection (AutoSync page) ---
+    // --- Recap (AutoSync page) ---
     bindNumberSetting(settings, { id: 'VectFox_summarizer_injection_count', key: 'summarizer_injection_count', initial: settings.summarizer_injection_count ?? 15, isInteger: true });
 
     // Full event detail toggle (default ON — includes structured fields per event).
@@ -1253,16 +1001,14 @@ function bindSettingsEvents(settings, callbacks) {
     // Max injection size (characters). 0 = no cap.
     bindNumberSetting(settings, { id: 'VectFox_summarizer_injection_max_chars', key: 'summarizer_injection_max_chars', initial: settings.summarizer_injection_max_chars ?? 10000, isInteger: true });
 
-    // Per-turn token-saved readout, fed by window.VectFox_LastGhost (set inside
-    // applyGhosting on every enabled generation). Refreshed on init, on toggle, and
-    // after each AI reply / swipe via the event subscriptions below. At a batch size above 1
-    // it also says how many messages stay verbatim and how many more until the next batch.
+    // Per-turn token-saved readout, fed by window.VectFox_LastGhost (set inside applyGhosting on every generation).
+    // Refreshed on init and after each AI reply / swipe via the event subscriptions below.
     const _messageCount = count => (count === 1 ? '1 message' : `${count.toLocaleString()} messages`);
     const _refreshGhostReadout = () => {
         const $el = $('#VectFox_eventbase_ghost_readout .vfx-notice-text');
         if ($el.length === 0) return;
-        if (!settings.eventbase_ghost_enabled || !settings.summarizer_injection_enabled) {
-            $el.text('Ghosting is off.');
+        if (!isVectFoxEnabled(settings)) {
+            $el.text('Ghosting is off while VectFox is off.');
             return;
         }
         const g = window.VectFox_LastGhost;
@@ -1270,99 +1016,20 @@ function bindSettingsEvents(settings, callbacks) {
             $el.text('Last turn: no reply yet.');
             return;
         }
-        const batchNote = typeof g.keptVerbatimCount === 'number'
-            ? ` In batches of ${_messageCount(g.batchSize)}: ${_messageCount(g.keptVerbatimCount)} kept verbatim, ${_messageCount(g.messagesUntilNextBatch)} until the next batch is taken out.`
-            : '';
         if (g.takenOutCount === 0) {
-            $el.text(`Last turn: nothing taken out, as no vectorized message is older than those kept.${batchNote}`);
+            $el.text('Last turn: nothing taken out, as no pass has committed a message that is still in the prompt.');
         } else {
-            $el.html(`Last turn: <strong>${_messageCount(g.takenOutCount)}</strong> taken out, about <strong>${g.approxTokens.toLocaleString()} tokens</strong> (${g.charsRemoved.toLocaleString()} characters) saved.${batchNote}`);
+            $el.html(`Last turn: <strong>${_messageCount(g.takenOutCount)}</strong> taken out, about <strong>${g.approxTokens.toLocaleString()} tokens</strong> (${g.charsRemoved.toLocaleString()} characters) saved.`);
         }
-    };
-
-    // Ghosting needs Summarizer Injection on (applyGhosting checks it too): its controls are
-    // disabled while it is off, and the Ghosting card says why.
-    const _applyGhostAvailability = () => {
-        const isSummarizerOn = !!settings.summarizer_injection_enabled;
-        const isGhostingOn = !!settings.eventbase_ghost_enabled;
-        $('#VectFox_eventbase_ghost_enabled').prop('disabled', !isSummarizerOn);
-        $('#VectFox_eventbase_ghost_keep_recent, [data-vfx-slider-for="VectFox_eventbase_ghost_keep_recent"], '
-            + '#VectFox_eventbase_ghost_batch_size, [data-vfx-slider-for="VectFox_eventbase_ghost_batch_size"]').prop('disabled', !isSummarizerOn || !isGhostingOn);
-        $('#VectFox_eventbase_ghost_needs_summarizer').toggle(!isSummarizerOn);
-        _refreshGhostReadout();
     };
 
     // Refresh the readout after each generation completes (reply + swipe regenerate).
     eventSource.on(event_types.MESSAGE_RECEIVED, _refreshGhostReadout);
     eventSource.on(event_types.MESSAGE_SWIPED, _refreshGhostReadout);
+    _refreshGhostReadout();
 
-    $('#VectFox_eventbase_ghost_enabled')
-        .prop('checked', !!settings.eventbase_ghost_enabled)
-        .on('change', function() {
-            settings.eventbase_ghost_enabled = $(this).prop('checked');
-            Object.assign(extension_settings.vectfox, settings);
-            saveSettingsDebounced();
-            _applyGhostAvailability();
-        });
-
-    bindNumberSetting(settings, { id: 'VectFox_eventbase_ghost_keep_recent', key: 'eventbase_ghost_keep_recent', initial: settings.eventbase_ghost_keep_recent ?? 1, isInteger: true });
-    bindNumberSetting(settings, { id: 'VectFox_eventbase_ghost_batch_size', key: 'eventbase_ghost_batch_size', initial: settings.eventbase_ghost_batch_size ?? 1, isInteger: true });
-
-    // While Summarizer Injection is on, the auto-sync window is held at 1 turn, so each reply
-    // is extracted before the next injection. The box's own events set it, which saves it and
-    // re-stamps the marker, so the hold never sets off a re-extraction.
-    const _applySummarizerLock = () => {
-        const enabled = !!settings.summarizer_injection_enabled;
-        const $window = $('#VectFox_eventbase_autosync_window_turns');
-        if (enabled && settings.eventbase_autosync_window_turns !== 1) {
-            $window.val(1).trigger('input').trigger('change');
-        }
-        $window.add('[data-vfx-slider-for="VectFox_eventbase_autosync_window_turns"]').prop('disabled', enabled);
-        $('#VectFox_autosync_window_lock_hint').toggle(enabled);
-        _applyGhostAvailability(); // ghosting requires summarizer injection — keep in sync
-    };
-
-    $('#VectFox_summarizer_injection_enabled')
-        .prop('checked', !!settings.summarizer_injection_enabled)
-        .on('change', function() {
-            const enabling = $(this).prop('checked');
-            settings.summarizer_injection_enabled = enabling;
-            Object.assign(extension_settings.vectfox, settings);
-            saveSettingsDebounced();
-            _applySummarizerLock();
-
-            // "Most recent N events" is only meaningful if the collection stays current,
-            // so turning the summarizer ON also turns auto-sync ON — reusing the auto-sync
-            // switch's OWN enable flow (backlog catch-up gate, lock, marker stamp) rather
-            // than duplicating it. Symmetric with the window hold above: while the
-            // summarizer runs, both the window (1 turn) and auto-sync (on) are bound to it.
-            //
-            // That flow may REFUSE (no chat, or no collection yet), and being async it
-            // cannot report back to this handler. It therefore turns the summarizer off
-            // itself via _disableSummarizerInjectionBecauseAutoSyncIsOff, so the pair never
-            // disagrees: a summarizer on beside auto-sync off would inject stale events as
-            // if they were the latest.
-            if (enabling) {
-                const $autosync = $('#VectFox_autosync_enabled');
-                if (!$autosync.prop('checked')) {
-                    $autosync.prop('checked', true).trigger('input');
-                }
-
-                // Ghosting is the summarizer's main payoff — the turns it takes out rely on
-                // its injection for recall — so default it ON when the summarizer is
-                // enabled. Soft default, NOT a hard lock (unlike the 1-turn window):
-                // the ghost checkbox stays editable so the user can uncheck it. Reuses
-                // the ghost checkbox's own change handler so the setting + availability
-                // stay in sync.
-                const $ghost = $('#VectFox_eventbase_ghost_enabled');
-                if (!$ghost.prop('checked')) {
-                    $ghost.prop('checked', true).trigger('change');
-                }
-            }
-        });
-
-    // Hide the Summarizer Injection and Ghosting cards on Standard without the plugin:
-    // listChunks returns no metadata there, so there are no events to inject. Mirror of
+    // Hide the Recap and Ghosting cards on Standard without the plugin:
+    // listChunks returns no metadata there, so there are no events to show. Mirror of
     // _refreshCosineWeightAvailability; also called on vector-backend change.
     _refreshSummarizerInjectionAvailability = async function() {
         const $cards = $('#VectFox_summarizer_injection_group, #VectFox_eventbase_ghost_group');
@@ -1372,8 +1039,45 @@ function bindSettingsEvents(settings, callbacks) {
         $cards.toggle(!(backend === 'standard' && !pluginUp));
     };
 
-    _applySummarizerLock();
     _refreshSummarizerInjectionAvailability();
+
+    // --- Rolling summary (ChatHistory page) ---
+    $('#VectFox_rolling_summary_prompt')
+        .val(settings.rolling_summary_prompt ?? DEFAULT_ROLLING_SUMMARY_PROMPT)
+        .on('input', function() {
+            settings.rolling_summary_prompt = String($(this).val());
+            Object.assign(extension_settings.vectfox, settings);
+            saveSettingsDebounced();
+        });
+    $('#VectFox_rolling_summary_prompt_reset').on('click', () => {
+        $('#VectFox_rolling_summary_prompt').val(DEFAULT_ROLLING_SUMMARY_PROMPT).trigger('input');
+    });
+    bindNumberSetting(settings, { id: 'VectFox_rolling_summary_words', key: 'rolling_summary_words', initial: settings.rolling_summary_words ?? 200, isInteger: true });
+    bindNumberSetting(settings, { id: 'VectFox_rolling_summary_response_length', key: 'rolling_summary_response_length', initial: settings.rolling_summary_response_length ?? 0, isInteger: true });
+    bindNumberSetting(settings, { id: 'VectFox_rolling_summary_messages_per_call', key: 'rolling_summary_messages_per_call', initial: settings.rolling_summary_messages_per_call ?? 40, isInteger: true });
+    $('#VectFox_rolling_summary_template')
+        .val(settings.rolling_summary_template ?? '[Summary: {{summary}}]')
+        .on('input', function() {
+            settings.rolling_summary_template = String($(this).val());
+            Object.assign(extension_settings.vectfox, settings);
+            saveSettingsDebounced();
+        });
+    $('#VectFox_rolling_summary_rebuild').on('click', async () => {
+        const { collection } = collectionInUse(extension_settings.vectfox);
+        if (!collection) {
+            toastr.info('This chat has no collection in use, so there is no summary to rebuild.', 'VectFox');
+            return;
+        }
+        try {
+            const result = await rebuildSummary(extension_settings.vectfox, collection);
+            if (result.isRebuilt) toastr.success('The rolling summary was written again.', 'VectFox');
+            else if (result.reason === 'no-record') toastr.info('No pass has run in this chat yet, so there is no summary to rebuild.', 'VectFox');
+            else toastr.error('The summary could not be rebuilt, so the previous one stays.', 'VectFox');
+        } catch (error) {
+            log.error('VectFox: rebuilding the rolling summary failed:', error);
+            toastr.error(error?.message || String(error), 'VectFox');
+        }
+    });
 
     // Auto-sync popup toggle
     $('#VectFox_autosync_popup')
@@ -1499,26 +1203,7 @@ function bindSettingsEvents(settings, callbacks) {
         if ($('#VectFox_story_arc_link_status').is(':visible')) refreshStoryLinkStatus(extension_settings.vectfox);
     });
 
-    document.addEventListener('vectfox:eventbase-synced', () => {
-        // The chat just gained a collection because the user was sent here by
-        // turning auto-sync on. Finish what they started: re-run the enable flow,
-        // which now finds a collection and takes the normal path (straight on if
-        // fully synced, catch-up prompt if not). Refreshing alone would re-read
-        // the stored off and leave the switch off.
-        const pendingChat = _autoSyncEnableAwaitingVectorizeForChat;
-        _autoSyncEnableAwaitingVectorizeForChat = null;
-        if (pendingChat && pendingChat === getCurrentChatId()) {
-            $('#VectFox_autosync_enabled').prop('checked', true).trigger('input');
-            return; // that flow sets the checkbox itself
-        }
-        _refreshAutoSync();
-    });
-
-    // Closed without vectorizing — the user changed their mind, so drop the
-    // intent rather than enabling auto-sync off some later unrelated run.
-    document.addEventListener('vectfox:content-vectorizer-closed', () => {
-        _autoSyncEnableAwaitingVectorizeForChat = null;
-    });
+    document.addEventListener('vectfox:eventbase-synced', _refreshAutoSync);
 
     // Injection position (where every VectFox block goes in the prompt)
     $('#VectFox_injection_position')

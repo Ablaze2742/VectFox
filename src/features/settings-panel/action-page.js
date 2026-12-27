@@ -20,7 +20,7 @@ import { textarea } from '../../shared/gui-dna/gui-dna-core.js';
 import { cleanupCorruptedCollections, deleteVectorsFolder } from '../collections/index.js';
 import { openDatabaseBrowser } from '../database-browser/index.js';
 import { openDiagnostics, refreshHealthPill } from '../diagnostics/index.js';
-import { buildSummarizerInjection, clearInterceptorPrompts, openContentVectorizer, refreshWorldInfoEntryDepthCache, syncOpenChat } from '../eventbase/index.js';
+import { clearInterceptorPrompts, openContentVectorizer, refreshWorldInfoEntryDepthCache, storedTopBlockOf, syncOpenChat } from '../eventbase/index.js';
 import { openTextCleaningDialog } from '../text-cleaning/index.js';
 import { ACTION_PAGE_ELEMENT_ID as ID, DEBUG_SWITCHES } from './action-page-markup.js';
 import { cleanUpLocks } from './lock-cleanup.js';
@@ -28,15 +28,12 @@ import { VECTFOX_OFF_NOTICE_HOOK, VECTFOX_TURN_ON_HOOK } from './panel-shell-mar
 
 const TOAST_TITLE = 'VectFox';
 
-/** Why the summarizer preview has nothing to show, by the reason buildSummarizerInjection gives. */
+/** Why the summary and recap preview has nothing to show, by the reason storedTopBlockOf gives. */
 const SUMMARIZER_EMPTY_REASONS = {
     'no-chat': { text: 'No chat is open.' },
-    'no-collection': { text: 'This chat has no EventBase collection yet. Vectorize it first.' },
+    'no-collection': { text: 'This chat has no EventBase collection yet. A pass starts one once a reply\'s prompt gets full.' },
     paused: { text: 'Its collection in use is paused in the Database Browser.' },
-    'no-events': { text: 'Its collection holds no events yet.' },
-    'backend-error': { text: 'The vector backend did not answer:' },
-    'listchunks-error': { text: 'Its collection could not be read:' },
-    error: { text: 'The preview failed:' },
+    'no-record': { text: 'No pass has run in this chat yet, so there is no summary or recap.' },
 };
 
 /** The master switch's on and off, set once wireActionPage has what they need. */
@@ -126,43 +123,30 @@ async function cleanUpCorruptedCollections() {
 }
 
 /**
- * Show the <VectFoxSummarizer> block that the summarizer injection would put into the prompt this turn, without
- * injecting it. Runs the injection's own path (buildSummarizerInjection), which ignores only the on/off setting, so the
- * preview works while the injection is off.
+ * Show the summary and recap block the next reply would put at the top of the chat history, without injecting it. It is
+ * the one the newest pass stored, so it says which message's pass built it.
  *
  * @param {object} settings - extension_settings.vectfox
  */
 async function previewSummarizerInjection(settings) {
-    let result;
-    try {
-        result = await buildSummarizerInjection(settings);
-    } catch (error) {
-        log.error('VectFox: Summarizer preview failed:', error);
-        result = { text: '', count: 0, reason: 'error', error: error?.message || String(error) };
-    }
-
-    const offLine = settings.summarizer_injection_enabled
-        ? []
-        : [{ icon: 'fa-circle-info', text: 'Summarizer Injection is off. This is what turning it on would inject.' }];
-    if (result.count > 0) {
+    const result = storedTopBlockOf(settings);
+    if (result.text) {
         const block = document.createElement('div');
-        block.innerHTML = textarea({ id: 'VectFox_summarizer_preview_text', value: result.text, rows: 16, isCode: true, title: 'Summarizer block' });
+        block.innerHTML = textarea({ id: 'VectFox_summarizer_preview_text', value: result.text, rows: 16, isCode: true, title: 'Summary and recap block' });
         block.firstElementChild.readOnly = true;
         await noticePopup([
-            { text: 'Summarizer preview' },
-            { text: 'Events this turn would inject:', name: String(result.count) },
-            ...(result.requested ? [{ text: 'At most:', name: String(result.requested) }] : []),
-            ...offLine,
+            { text: 'Summary and recap preview' },
+            { text: 'Built by the pass at chat message:', name: `#${result.chatIndex}` },
+            { text: 'Messages that pass took out:', name: String(result.messagesCommitted ?? 0) },
         ], { body: block.firstElementChild, isWide: true });
         return;
     }
     const reason = SUMMARIZER_EMPTY_REASONS[result.reason];
     await noticePopup([
-        { text: 'Summarizer preview' },
+        { text: 'Summary and recap preview' },
         { text: 'Nothing would be injected this turn.' },
         // A chat with collections and none in use: why, in the words every reader of it gives (collectionInUse).
-        result.problem ? { text: result.problem } : reason ? { text: reason.text, name: result.error } : { text: 'Reason:', name: result.reason },
-        ...offLine,
+        result.problem ? { text: result.problem } : reason ? { text: reason.text } : { text: 'Reason:', name: result.reason },
     ]);
 }
 

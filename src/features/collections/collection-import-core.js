@@ -112,7 +112,7 @@ export function describeImportOverCollection(here, file) {
         here.characterLockCount ? counted(here.characterLockCount, 'character') : '',
     ].filter(Boolean);
     if (lockWords.length) replaced.push({ text: 'Locked to:', name: `${lockWords.join(' and ')}, unlocked` });
-    if (meta.autoSync) replaced.push({ text: 'Auto-sync:', name: 'on, turned off' });
+    if (meta.autoSyncPaused) replaced.push({ text: 'Auto-sync:', name: 'paused, resumed' });
     if (meta.enabled === false) replaced.push({ text: 'Paused:', name: 'yes, resumed' });
 
     const keptWords = [

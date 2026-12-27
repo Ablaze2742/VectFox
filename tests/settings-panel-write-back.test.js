@@ -59,7 +59,12 @@ vi.mock('../src/features/collections/index.js', () => ({
     setEventBaseWindowsForExport: vi.fn(),
 }));
 vi.mock('../src/features/eventbase/index.js', () => ({
+    DEFAULT_ROLLING_SUMMARY_PROMPT: 'Summarize the story so far.',
+    MIN_THRESHOLD_GAP_PERCENT: 10,
     clearCachesForDeletedOrImportedCollection: vi.fn(),
+    compactionPercentsOf: vi.fn(() => ({ thresholdPercent: 75, watermarkPercent: 35 })),
+    noticeBranchWithoutCollection: vi.fn(),
+    setCompactionMeter: vi.fn(),
     followCollectionInUse: vi.fn(),
     refreshWorldInfoEntryDepthCache: vi.fn(),
     runEventBaseReplyStep: vi.fn(),

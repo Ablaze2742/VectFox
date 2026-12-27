@@ -4,7 +4,7 @@
  *   - every key of RETIRED_SETTING_KEYS is deleted, at the values released VectFox 3.6.17 saved, and each log domain
  *     of RETIRED_LOG_DOMAINS from `debug_domain`, and every other key is left: Compare per event's
  *     `eventbase_compare_rerank_verbose`, the `rerank` log domain Compare re-rank's switch saves, Insert batch size,
- *     EventBase's window and take-out batch sizes and Agent Mode's settings among them, so a key that only ends in a
+ *     EventBase's window size, the memory pass thresholds and Agent Mode's settings among them, so a key that only ends in a
  *     retired name stays
  *   - one saved alone is deleted alone
  *   - a second run is a no-op
@@ -25,7 +25,8 @@ const settingsThatStay = () => ({
     debug_domain: { rerank: true },
     insert_batch_size: 10,
     eventbase_window_size: 2,
-    eventbase_ghost_batch_size: 1,
+    eventbase_autosync_settle_lag: true,
+    compaction_threshold_percent: 75,
     agentic_retrieval_timeout_ms: 30000,
     agent_provider: 'openrouter',
     vector_hedge_enabled: true,
@@ -44,6 +45,11 @@ const savedWithTheKeys = () => ({
     enabled_chats: true,
     summarize_timeout_ms: 30000,
     webllm_model: '',
+    summarizer_injection_enabled: false,
+    eventbase_ghost_enabled: false,
+    eventbase_ghost_keep_recent: 1,
+    eventbase_ghost_batch_size: 1,
+    eventbase_autosync_window_turns: 1,
     ...settingsThatStay(),
     // The Route rules switch's log domain, beside one that stays, as released VectFox 4.1.13 saved it.
     debug_domain: { ...settingsThatStay().debug_domain, story_arc: false },
@@ -55,7 +61,7 @@ describe('migration_remove_retired_settings', () => {
         const result = migration_remove_retired_settings(settings);
 
         expect(result).toEqual({
-            migrated: 11,
+            migrated: 16,
             keys: [
                 'eventbase_compare_rerank',
                 'vector_group_embedding_call',
@@ -67,6 +73,11 @@ describe('migration_remove_retired_settings', () => {
                 'enabled_chats',
                 'summarize_timeout_ms',
                 'webllm_model',
+                'summarizer_injection_enabled',
+                'eventbase_ghost_enabled',
+                'eventbase_ghost_keep_recent',
+                'eventbase_ghost_batch_size',
+                'eventbase_autosync_window_turns',
                 'debug_domain.story_arc',
             ],
         });

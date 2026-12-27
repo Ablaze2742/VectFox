@@ -228,12 +228,14 @@ describe('the one read path', () => {
         expect(readers).toEqual({
             // Story order: extraction, its runs and counts, and /vf-vectorize's message IDs mapped onto it.
             'features/eventbase/content-vectorizer.js': ['openChatStoryOrder', 'storyMessages'],
-            'features/eventbase/eventbase-chat-sync.js': ['storyMessages'],
+            'features/eventbase/eventbase-chat-sync.js': ['openChatStoryOrder', 'storyMessages'],
             'features/eventbase/eventbase-fork.js': ['storyMessages'],
             'features/eventbase/eventbase-read-again.js': ['storyMessages'],
             'features/eventbase/eventbase-store.js': ['storyMessages'],
             'features/eventbase/eventbase-workflow.js': ['storyMessages'],
-            'features/settings-panel/settings-panel.js': ['storyMessages'],
+            // The memory pass: the messages a commit moves its boundary over, and the pass records written on them.
+            'features/eventbase/compaction-commit.js': ['chatMessages', 'openChatStoryOrder'],
+            'features/eventbase/compaction.js': ['chatMessages'],
             // The chat as the model reads it: the search text among it, a reply's and a search's outside one.
             'features/diagnostics/query-tester.js': ['chatMessages'],
             'features/eventbase/agentic-retrieval.js': ['chatMessages'],

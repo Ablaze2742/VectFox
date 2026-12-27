@@ -57,12 +57,12 @@ So use 1 on a strict free tier or a single local GPU. Go to 8 on a paid cloud pr
 
 Once a chat is vectorized, it has to keep up with the new messages. 2 ways:
 
-- **Auto-sync this chat**, on the **AutoSync** page, reads each new turn as you play. **Turns** sets how many turns go into 1 read, and a turn is your message and its reply.
-- **Sync chat**, on the **Action** page, reads what EventBase hasn't read yet, after you confirm. That's for when auto-sync is off.
+- **Memory passes** read the chat as you play, with nothing to turn on. Once a reply's prompt reaches the **Pass threshold** (75% of the room by default), a pass reads the oldest unread messages, in windows of 2 turns, until what's left unread fits in **Unread messages after a pass**. [Recent memory and memory passes](recent-memory.md) explains the pass.
+- **Sync chat**, on the **Action** page, reads what EventBase hasn't read yet, after you confirm. That's for catching up by hand ahead of a pass. A pass that follows commits what it read.
 
-Auto-sync waits for the latest turn to settle before it reads it. So a swipe or a regenerate doesn't leave the old reply's events behind.
+A pass never reads the latest exchange, the last 2 messages, so a swipe or a regenerate doesn't leave the old reply's events behind.
 
-**Toast on extraction** shows a toast each time auto-sync starts a window. **Progress window** shows the progress panel while it runs, which is off by default, so auto-sync stays quiet.
+**Toast on extraction** shows a toast each time a pass starts a window. **Progress window** shows the progress panel while it runs, which is off by default, so passes stay quiet.
 
 ## Reading part of a chat again
 
@@ -111,13 +111,13 @@ Delete collections only in the Database Browser. The [FAQ](../getting-started/fa
 
 A branch or a checkpoint in SillyTavern is a new chat file, with a copy of your story up to the message you branched at. To VectFox it's a new story. It gets a collection of its own, and it never writes into the parent's. That's on purpose: if a branch wrote into the parent's collection, the parent's memory would be wrong for good once you went back to it.
 
-So a new branch has no memory yet, and auto-sync doesn't run in it until you vectorize it. VectFox tells you so:
+So a new branch has no memory yet, and its first memory pass asks what to do. VectFox tells you so:
 
 - The **AutoSync** page says the chat is a branch, and isn't vectorized yet.
-- Opening the branch shows a yellow toast, when the parent chat uses auto-sync.
+- Opening the branch shows a yellow toast, when the parent chat has a collection.
 - The first **Vectorize** or **Resume** asks before it reads the branch as a new story. You pay for each window, as in any chat.
 
-Turning **Auto-sync this chat** on in the branch can save you most of that bill. It offers to copy the parent's events for the messages both chats share, with no model calls, then reads only what's new in the branch.
+The branch's first memory pass can save you most of that bill. It offers to copy the parent's events for the messages both chats share, with no model calls, then reads only what's new in the branch.
 
 Don't lock the parent's collection to the branch in the **Database Browser**. Replies there would read the parent's whole story, including what happened after the branch point.
 

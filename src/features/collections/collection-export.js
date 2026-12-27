@@ -706,9 +706,9 @@ export async function importCollection(exportData, settings, options = {}) {
             // but stamp creatorHandle explicitly too so ownership is authoritative and
             // doesn't depend on registerCollection's name-parse heuristic.
             creatorHandle: targetHandle,
-            // Convert = unchecked: no character lock, auto-sync off.
+            // Convert = unchecked: no character lock, passes not paused.
             lockedToCharacterIds: [],
-            autoSync: false,
+            autoSyncPaused: false,
         };
 
         // Merge with exported settings

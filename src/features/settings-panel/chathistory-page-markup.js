@@ -125,10 +125,55 @@ function extractionPromptCard() {
 }
 
 /**
- * The ChatHistory page's cards: EventBase extraction, retrieval, re-rank weights and extraction prompt.
+ * The rolling summary each memory pass updates, on the EventBase model's connection. Its settings copy SillyTavern's
+ * Summarize extension.
+ */
+function rollingSummaryCard() {
+    const reset = buttonWithId({ id: 'VectFox_rolling_summary_prompt_reset', text: 'Reset prompt', icon: 'fa-rotate-left' });
+    return `<section class="vfx-card">
+        ${cardHeader({ icon: 'fa-scroll', title: 'Rolling summary', description: 'Each memory pass adds the messages it takes out of the prompt to one summary.', actions: reset })}
+        <div class="vfx-card-body vfx-grid">
+            ${field([
+                fieldLabel({ text: 'Prompt', forId: 'VectFox_rolling_summary_prompt', hasHelp: true }),
+                textarea({ id: 'VectFox_rolling_summary_prompt', rows: 12, isCode: true }),
+                hint({ text: '{{words}}: target length. {{summary}}: summary so far. {{messages}}: messages to add.' }),
+                detail({ text: 'The summary is written in the language of the messages. With no summary yet, {{summary}} reads "(none yet)". Reset prompt goes back to the built-in one.' }),
+            ], { isSpan: true })}
+            ${field([
+                fieldLabel({ text: 'Target summary length (words)', forId: 'VectFox_rolling_summary_words' }),
+                sliderNumber({ id: 'VectFox_rolling_summary_words', min: 25, max: 1000, step: 25, title: 'Words' }),
+                hint({ text: 'How long the model should keep the summary.' }),
+            ])}
+            ${field([
+                fieldLabel({ text: 'Response length (tokens)', forId: 'VectFox_rolling_summary_response_length', hasHelp: true }),
+                sliderNumber({ id: 'VectFox_rolling_summary_response_length', min: 0, max: 4096, step: 16, title: 'Tokens' }),
+                hint({ text: '0 uses the EventBase model\'s Max output tokens.' }),
+                detail({ text: 'A reply the model cuts off fails the summary, so keep this above the target length, a token being about three quarters of a word. A thinking model spends it before it writes.' }),
+            ])}
+            ${field([
+                fieldLabel({ text: 'Messages per call', forId: 'VectFox_rolling_summary_messages_per_call', hasHelp: true }),
+                sliderNumber({ id: 'VectFox_rolling_summary_messages_per_call', min: 1, max: 250, step: 1, title: 'Messages' }),
+                hint({ text: 'A first pass can cover hundreds of messages, so it makes many calls.' }),
+                detail({ text: 'A pass that fails to summarize still takes its messages out of the prompt; the next pass summarizes from where the summary stopped.' }),
+            ])}
+            ${field([
+                fieldLabel({ text: 'Injection template', forId: 'VectFox_rolling_summary_template' }),
+                input({ id: 'VectFox_rolling_summary_template', type: 'text' }),
+                hint({ text: '{{summary}} marks where the summary goes, at the top of the chat history.' }),
+            ], { isSpan: true })}
+            ${field([
+                buttonWithId({ id: 'VectFox_rolling_summary_rebuild', text: 'Rebuild summary', icon: 'fa-arrows-rotate' }),
+                hint({ text: 'Writes the summary again from the first message, after you edit the prompt or messages.' }),
+            ], { isSpan: true })}
+        </div>
+    </section>`;
+}
+
+/**
+ * The ChatHistory page's cards: EventBase extraction, retrieval, re-rank weights, extraction prompt and rolling summary.
  *
  * @returns {string}
  */
 export function chatHistoryPageMarkup() {
-    return extractionCard() + retrievalCard() + rerankWeightsCard() + extractionPromptCard();
+    return extractionCard() + retrievalCard() + rerankWeightsCard() + extractionPromptCard() + rollingSummaryCard();
 }

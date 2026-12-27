@@ -143,7 +143,7 @@ describe('the warning on a generation', () => {
         const blocksLength = `${MEMORY.trim()}\n${RECAP.trim()}`.length;
         const toSet = Math.ceil((150000 + blocksLength + 10000) / 10000) * 10000;
         expect(toastText()).toBe(`Context Size 150,000 tokens is not enough for VectFox's memory. Set Context Size to ${toSet.toLocaleString('en')} tokens, then regenerate.`);
-        expect(log.warn.mock.calls[0][0]).toContain('left the memory block and the Summarizer Injection block out of this prompt');
+        expect(log.warn.mock.calls[0][0]).toContain('left the memory block and the summary and recap block out of this prompt');
     });
 
     it('warns on each generation that leaves the blocks out', async () => {

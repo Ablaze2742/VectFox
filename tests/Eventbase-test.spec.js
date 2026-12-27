@@ -2052,7 +2052,7 @@ test('TEST 014 — Auto-sync backfill: fingerprint cache prevents duplicate wind
 //     counts auto-sync's, start at the marker, and the filter
 //     `w.start >= marker` keeps them. This is the EXACT filter used inside
 //     runEventBaseIngestion at its auto-sync marker block (eventbase-workflow.js).
-//   - clearAutoSyncMarker removes the entry cleanly so the next enable
+//   - clearing the marker removes the entry cleanly so the next enable
 //     stamps a fresh value for the current chat state.
 //
 // Boundary rules:
@@ -2065,7 +2065,6 @@ test('TEST 015 — Auto-sync window-size change: start marker filters obsolete w
         const base = '/scripts/extensions/third-party/VectFox/';
         const {
             getAutoSyncMarker,
-            clearAutoSyncMarker,
             writeEventBaseProgress,
             autoSyncFirstWindowStart,
         } = await import(base + 'src/features/eventbase/eventbase-store.js');
@@ -2148,14 +2147,14 @@ test('TEST 015 — Auto-sync window-size change: start marker filters obsolete w
             }
             console.log(`${TEST} Phase 4 ✓ boundary at start === marker correctly included`);
 
-            // ═══ Phase 5 — clearAutoSyncMarker removes the entry ═══
+            // ═══ Phase 5 — clearing the marker removes the entry ═══
             // Called when auto-sync is disabled, so re-enabling later
             // re-computes a fresh marker for the current chat state.
-            console.log(`${TEST} Phase 5: clearAutoSyncMarker removes the entry`);
-            clearAutoSyncMarker(testKey);
+            console.log(`${TEST} Phase 5: clearing the marker removes the entry`);
+            writeEventBaseProgress(testKey, { autoSyncStartMarker: undefined });
             const cleared = getAutoSyncMarker(testKey);
             if (cleared !== undefined) {
-                console.error(`${TEST} [FAIL] Phase 5: clearAutoSyncMarker left value ${cleared} — should be undefined after clear`);
+                console.error(`${TEST} [FAIL] Phase 5: clearing the marker left value ${cleared} — should be undefined after clear`);
                 return;
             }
             console.log(`${TEST} Phase 5 ✓ marker cleared, fresh re-enable would re-compute`);
@@ -2163,11 +2162,11 @@ test('TEST 015 — Auto-sync window-size change: start marker filters obsolete w
             console.log(`${TEST} [PASS] Auto-sync start marker correctly gates the window filter — windowSize-change protection holds: auto-sync's windows start at the marker, the filter keeps them, boundary at start === marker included`);
         } finally {
             try {
-                clearAutoSyncMarker(testKey);
+                writeEventBaseProgress(testKey, { autoSyncStartMarker: undefined });
                 const after = getAutoSyncMarker(testKey);
                 deleteCollectionMeta(testKey);
                 if (after !== undefined) {
-                    console.warn(`${TEST} [WARN] clearAutoSyncMarker left a stale value: ${after}`);
+                    console.warn(`${TEST} [WARN] clearing the marker left a stale value: ${after}`);
                 } else {
                     console.log(`${TEST} Cleanup ✓ marker cleared for ${testKey}`);
                 }
@@ -2222,7 +2221,6 @@ test('TEST 016 — stampAutoSyncMarker smart placement (production-function smok
         const {
             stampAutoSyncMarker,
             getAutoSyncMarker,
-            clearAutoSyncMarker,
             writeEventBaseProgress,
         } = await import(base + 'src/features/eventbase/eventbase-store.js');
         const { registerCollection, deleteCollection } = await import(base + 'src/features/collections/collection-loader.js');
@@ -2339,11 +2337,11 @@ test('TEST 016 — stampAutoSyncMarker smart placement (production-function smok
             // live retrieval. Deleting a collection with nothing on disk is harmless,
             // so it runs unconditionally, as the beforeAll cleanup deletes leftovers.
             try {
-                clearAutoSyncMarker(keyBranchB);
-                clearAutoSyncMarker(syntheticRegistryKey);
+                writeEventBaseProgress(keyBranchB, { autoSyncStartMarker: undefined });
+                writeEventBaseProgress(syntheticRegistryKey, { autoSyncStartMarker: undefined });
                 if (getAutoSyncMarker(keyBranchB) !== undefined ||
                     getAutoSyncMarker(syntheticRegistryKey) !== undefined) {
-                    console.warn(`${TEST} [WARN] clearAutoSyncMarker left stale values: B=${getAutoSyncMarker(keyBranchB)} C=${getAutoSyncMarker(syntheticRegistryKey)}`);
+                    console.warn(`${TEST} [WARN] clearing the marker left stale values: B=${getAutoSyncMarker(keyBranchB)} C=${getAutoSyncMarker(syntheticRegistryKey)}`);
                 }
                 deleteCollectionMeta(keyBranchB);
                 try { await deleteCollection(syntheticCollectionId, settings, syntheticRegistryKey); } catch (cleanupError) { console.warn('[e2e cleanup] deleteCollection failed:', cleanupError); }

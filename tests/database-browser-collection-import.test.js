@@ -76,7 +76,7 @@ const { importCollection, loadAllCollections, readImportTarget } = await import(
 
 const SETTINGS = { vector_backend: 'qdrant', embedding_provider: 'openrouter', superadmin: true, story_arc_mode_enabled: true };
 const COLLECTION_ID = 'vf_eventbase_qdrant_heron_tamsin_aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
-const EMPTY_META = { enabled: true, autoSync: false, displayName: null, storyEntityMerges: {}, storyEntityHiddenNames: [] };
+const EMPTY_META = { enabled: true, autoSyncPaused: false, displayName: null, storyEntityMerges: {}, storyEntityHiddenNames: [] };
 const MERGES_HERE = { Tamsin: ['Tam'], Heron: ['the captain', 'Captain Heron'] };
 // The settings block VectFox 3.6 writes into every collection file: no StoryArc lists.
 const RELEASED_FILE_SETTINGS = { alwaysActive: false, triggers: [], triggerMatchMode: 'any', context: '', xmlTag: '' };
@@ -121,7 +121,7 @@ describe('Import a collection with a collection file', () => {
     it('names what it replaces in the collection here with the file\'s ID, and Cancel imports nothing', async () => {
         host.answer = false;
         host.fileData = collectionFile({ storyEntityMerges: { Rose: ['Rosie'] }, storyEntityHiddenNames: [] });
-        host.target = targetHere({ chunkCount: 1100, meta: { ...EMPTY_META, storyEntityMerges: MERGES_HERE, autoSync: true }, chatLockCount: 2 }, host.fileData);
+        host.target = targetHere({ chunkCount: 1100, meta: { ...EMPTY_META, storyEntityMerges: MERGES_HERE, autoSyncPaused: true }, chatLockCount: 2 }, host.fileData);
 
         const sentences = await pressImport();
 
@@ -135,7 +135,7 @@ describe('Import a collection with a collection file', () => {
             'Deleted:', '1100 chunks, with the StoryArc links of their events',
             "Names merged into another on StoryArc's Entity tab:", "3, with the file's 1",
             'Locked to:', '2 chats, unlocked',
-            'Auto-sync:', 'on, turned off',
+            'Auto-sync:', 'paused, resumed',
             'Import replaces them. Cancel leaves everything as it is.',
         ]);
         expect(importCollection).not.toHaveBeenCalled();

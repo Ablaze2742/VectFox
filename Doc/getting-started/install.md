@@ -87,7 +87,7 @@ Install it with `git clone`, like above, and NOT from a ZIP. A ZIP can't update 
 
 ## What you get without Qdrant
 
-On the Standard backend, the search, the injection, Summarizer Injection and the Database Browser all work. Here's what changes:
+On the Standard backend, the search, the injection, the recap and the Database Browser all work. Here's what changes:
 
 | Feature | Standard | Qdrant, cloud or local |
 | --- | --- | --- |

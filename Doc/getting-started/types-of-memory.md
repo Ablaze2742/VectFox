@@ -42,7 +42,7 @@ VectFox keeps it as events:
 - [EventBase](../features/eventbase.md) pulls the events out of every reply, and keeps every single one in a vector database.
 - [The search](../features/search.md) brings back the few events each reply needs.
 - [StoryArc](../features/story-arc.md) follows a story thread back, and sends the whole chain, from where it started to now.
-- [Summarizer Injection](../features/recent-memory.md), once you turn it on, keeps the newest events in every prompt, so the last few turns never have to win a search.
+- [The recap and the rolling summary](../features/recent-memory.md), at the top of the prompt once a memory pass has run, keep the newest events and the story so far in every prompt, so the last few turns never have to win a search.
 
 What goes wrong without it: the AI makes up the past. Ask about something from 300 replies ago, and you get a guess that sounds right.
 

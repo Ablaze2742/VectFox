@@ -14,9 +14,8 @@
  * nothing to read, the AutoSync page's Up to date included, or a run found nothing new, answering how it went in
  * READ_OUTCOME's words; /vf-vectorize reads a stretch named by message IDs after Sync's checks, through Catch up once
  * the user confirms the count of its windows' unread messages, or through Read again after its red confirm, its
- * messages named by their IDs, and says in a dialog when the stretch has nothing to read; the auto-sync catch-up reads
- * the open chat's new messages with no dialog. A run ends at the End message when one is set, and with Read windows
- * already read again on, Vectorize reads the stretch again after a red confirm of what it replaces and costs
+ * messages named by their IDs, and says in a dialog when the stretch has nothing to read; a run ends at the End message
+ * when one is set, and with Read windows already read again on, Vectorize reads the stretch again after a red confirm of what it replaces and costs
  * (eventbase-read-range-again.md).
  */
 /* global document, window, toastr -- this file runs under the jsdom environment, and stubs SillyTavern's toastr per test */
@@ -155,7 +154,7 @@ vi.mock('../src/shared/progress-tracker.js', () => ({ progressTracker: { setCanc
 vi.mock('../src/shared/model-config-notifier.js', () => ({ isInvalidModelConfigError: () => false, notifyInvalidModel: vi.fn() }));
 vi.mock('../src/shared/pick-files.js', () => ({ pickFiles: vi.fn(async () => []) }));
 
-const { openContentVectorizer, backfillCurrentChatWithProgress, syncOpenChat, vectorizeOpenChatStretch } = await import('../src/features/eventbase/content-vectorizer.js');
+const { openContentVectorizer, syncOpenChat, vectorizeOpenChatStretch } = await import('../src/features/eventbase/content-vectorizer.js');
 const { runEventBaseOnOpenChat } = await import('../src/features/eventbase/eventbase-chat-sync.js');
 const { runEventBaseIngestion } = await import('../src/features/eventbase/eventbase-workflow.js');
 const { askWhichChatCollection, startNewChatCollection } = await import('../src/features/eventbase/eventbase-chat-collections.js');
@@ -981,14 +980,5 @@ describe('/vf-vectorize\'s stretch, named by message IDs', () => {
         const { progressTracker } = await import('../src/shared/progress-tracker.js');
         progressTracker.setCancelHandler.mock.calls.at(-1)[0]();
         expect(await running).toBe('stopped');
-    });
-});
-
-describe('the auto-sync catch-up', () => {
-    it("reads the open chat's new messages at the window size its collection keeps, with no dialog, and announces no close", async () => {
-        host.keptWindowSize = 6;
-        expect(await backfillCurrentChatWithProgress()).toEqual({ ran: true });
-        expect(runEventBaseOnOpenChat.mock.calls[0][2]).toMatchObject({ startFromMessage: 1, parallelWindows: 1, skipTipFallback: false, windowSizeOverride: 6 });
-        expect(closed).toEqual([]);
     });
 });

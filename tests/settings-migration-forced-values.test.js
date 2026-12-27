@@ -8,6 +8,7 @@ import {
     forcedSettingValueIds,
     migration_apply_forced_setting_values,
 } from '../src/app/settings-migration-forced-values.js';
+import { RETIRED_SETTING_KEYS } from '../src/app/settings-migration-retired-settings.js';
 
 const pushes = Object.freeze([
     Object.freeze({ id: 'budget-4000', key: 'lore_budget', value: 4000 }),
@@ -85,16 +86,10 @@ describe('FORCED_SETTING_VALUES', () => {
         expect(forcedSettingValueIds()).toEqual(ids);
     });
 
-    it('sets an older install to 15 recent events, 1 message kept verbatim and the chat at depth 2, its switches untouched', () => {
-        const settings = {
-            summarizer_injection_count: 20, eventbase_ghost_keep_recent: 10, position: 0, depth: 4,
-            summarizer_injection_enabled: false, eventbase_ghost_enabled: false,
-        };
+    it('sets an older install to 15 recent events and the chat at depth 2', () => {
+        const settings = { summarizer_injection_count: 20, position: 0, depth: 4 };
         migration_apply_forced_setting_values(settings);
-        expect(settings).toMatchObject({
-            summarizer_injection_count: 15, eventbase_ghost_keep_recent: 1, position: 1, depth: 2,
-            summarizer_injection_enabled: false, eventbase_ghost_enabled: false,
-        });
+        expect(settings).toMatchObject({ summarizer_injection_count: 15, position: 1, depth: 2 });
         expect(settings.forced_setting_values_applied).toEqual(FORCED_SETTING_VALUES.map(push => push.id));
     });
 
@@ -108,10 +103,11 @@ describe('FORCED_SETTING_VALUES', () => {
         expect(settings.eventbase_custom_prompt).toBe('Written after the upgrade: {{text}}');
     });
 
-    it('turns on neither Summarizer Injection nor ghosting where the install saved no switch', () => {
+    it('never writes back a setting the retired-settings migration deletes', () => {
         const settings = { summarizer_injection_count: 20 };
         migration_apply_forced_setting_values(settings);
-        expect(settings).not.toHaveProperty('summarizer_injection_enabled');
-        expect(settings).not.toHaveProperty('eventbase_ghost_enabled');
+        const retired = new Set(RETIRED_SETTING_KEYS);
+        for (const push of FORCED_SETTING_VALUES) expect(retired.has(push.key)).toBe(false);
+        expect(settings).not.toHaveProperty('eventbase_ghost_keep_recent');
     });
 });

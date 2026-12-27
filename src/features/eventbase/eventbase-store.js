@@ -18,7 +18,7 @@ import {
     getCollectionRegistry,
     getCollectionMeta,
     setCollectionMeta,
-    setCollectionAutoSync,
+    setCollectionAutoSyncPaused,
 } from '../collections/index.js';
 import { buildEmbedText } from './eventbase-schema.js';
 import { findReplacedEvents, linksMovedToReplacements, mayHoldEarlierEvents, replacementIdsOf, windowSpanOf } from './eventbase-window-replacement-core.js';
@@ -627,15 +627,6 @@ export function getAutoSyncMarker(registryKey) {
 }
 
 /**
- * Clear a collection's auto-sync start marker. Called when auto-sync is
- * disabled, so re-enabling later re-computes a fresh marker.
- * @param {string} registryKey - The collection's registry key ("backend:id")
- */
-export function clearAutoSyncMarker(registryKey) {
-    writeEventBaseProgress(registryKey, { autoSyncStartMarker: undefined });
-}
-
-/**
  * Move a collection's auto-sync start marker back when the chat got shorter than it, as it does when messages are
  * deleted or a summarizer replaces some with a summary. Past the end, the marker would keep auto-sync from reading
  * anything until the chat grew past it again, the new messages before it included. It moves to the chat's unread end:
@@ -689,8 +680,8 @@ export function autoSyncFirstWindowStart(registryKey, step) {
  *     chat that was never vectorized).
  *
  * Floor override: pass `{ floor: 'chatLength' }` to force "from now on" placement
- * regardless of existing coverage — used by the auto-sync enable flow's "Just keep
- * up from here" choice, where the user explicitly declines backfilling the gap.
+ * regardless of existing coverage. `{ emptyMarker: 0 }` places a collection with no events at that message instead of at
+ * the chat's length: a memory pass reads a chat from its first message, so a chat's first pass has no unread gap to skip.
  *
  * The chat's length counts its messages as a run does, those with text in story order (storyMessages), the positions
  * its windows and stored events use. Auto-sync's windows start at the marker (autoSyncFirstWindowStart), so the window
@@ -698,7 +689,7 @@ export function autoSyncFirstWindowStart(registryKey, step) {
  *
  * @param {string} registryKey - The collection's registry key ("backend:id")
  * @param {object} settings
- * @param {{ floor?: 'chatLength' }} [options]
+ * @param {{ floor?: 'chatLength', emptyMarker?: number }} [options]
  * @returns {Promise<number>}  The marker that was stamped.
  */
 export async function stampAutoSyncMarker(registryKey, settings, options = {}) {
@@ -729,7 +720,7 @@ export async function stampAutoSyncMarker(registryKey, settings, options = {}) {
         log.warn(`[EventBase AutoSyncMarker] listChunks failed for ${collectionId} — falling back to chat-tail marker:`, err?.message || err);
     }
 
-    const marker = maxEnd >= 0 ? maxEnd + 1 : chatLength;
+    const marker = maxEnd >= 0 ? maxEnd + 1 : (options.emptyMarker ?? chatLength);
     writeEventBaseProgress(registryKey, { autoSyncStartMarker: marker });
     log.lifecycle(`[EventBase] AutoSyncMarker stamped: collection=${registryKey}, marker=${marker} (maxEnd=${maxEnd}, chatLength=${chatLength})`);
     return marker;
@@ -1216,7 +1207,7 @@ export function findEventBaseCollectionsForChat(uuid) {
  */
 export function pauseCollectionAutoSync(registryKey) {
     if (!registryKey) return;
-    setCollectionAutoSync(registryKey, false);
+    setCollectionAutoSyncPaused(registryKey, true);
     globalThis.document?.dispatchEvent(new CustomEvent('vectfox:collections-updated'));
 }
 

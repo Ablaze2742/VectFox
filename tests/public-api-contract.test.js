@@ -131,8 +131,8 @@ const CONTRACT = Object.freeze({
     eventChanges: ['summary', 'cause', 'result', 'characters', 'locations', 'importance', 'storyTime', 'sceneTime'],
     // The settings getSettingsSnapshot() gives, by their public names.
     settings: [
-        'enabled', 'ghostingEnabled', 'ghostingKeepRecent', 'ghostingBatchSize', 'summarizerInjectionEnabled',
-        'summarizerInjectionCount', 'summarizerInjectionFullDetail', 'summarizerInjectionMaxChars', 'autoSyncWindowTurns',
+        'enabled', 'ghostingEnabled', 'summarizerInjectionEnabled', 'compactionThresholdPercent', 'compactionWatermarkPercent',
+        'summarizerInjectionCount', 'summarizerInjectionFullDetail', 'summarizerInjectionMaxChars',
         'autoSyncSettleLag', 'requestMarkEnabled', 'writeQuestionsSuppressed',
     ],
     // The fields of each EventBase event listEvents() and search() give.

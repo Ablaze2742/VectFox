@@ -255,7 +255,7 @@ function _orderEventsForPresentation(events) {
 // StoryArc block
 // ---------------------------------------------------------------------------
 
-const STORY_LINE_NOTE = 'Each line starts with its position in the conversation: a smaller # happened earlier. Do not quote these numbers.';
+export const STORY_LINE_NOTE = 'Each line starts with its position in the conversation: a smaller # happened earlier. Do not quote these numbers.';
 
 const STORY_ARC_HEADER_BY_SHAPE = {
     scene: `Earlier events tied to this moment, oldest → newest. ${STORY_LINE_NOTE}`,

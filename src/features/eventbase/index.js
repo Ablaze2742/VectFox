@@ -19,43 +19,38 @@
 //
 // Re-exports only. Code outside this folder imports the feature here, never its files (.dependency-cruiser.cjs).
 export { testAgentModeConnection, testStoryArcConnection } from './agentic-retrieval.js';
-export { backfillCurrentChatWithProgress, openContentVectorizer, syncOpenChat, vectorizeOpenChatStretch } from './content-vectorizer.js';
+export { openContentVectorizer, syncOpenChat, vectorizeOpenChatStretch } from './content-vectorizer.js';
 export { READ_OUTCOME } from './content-vectorizer-core.js';
 export { setEventBaseListeners } from './eventbase-announcements.js';
 export {
-    askWhichChatCollection, branchParentChatId, chatOwnCollections, collectionInUse, followCollectionInUse,
+    branchParentChatId, chatOwnCollections, collectionInUse, followCollectionInUse,
     lockCollectionToOpenChat, noticeBranchWithoutCollection, openChatCollectionInUse, showNoCollectionInUse,
     useChatCollection,
 } from './eventbase-chat-collections.js';
 export { describeCompaction } from './eventbase-compaction-core.js';
 export { compactCollection, planCollectionCompaction } from './eventbase-compaction.js';
-export { runAutoSync } from './eventbase-chat-sync.js';
+export { getChatPassStatus, runAutoSync } from './eventbase-chat-sync.js';
 export { deleteEventPoints, readEventsById, writeEventFields, writeEventText } from './eventbase-event-edits.js';
 export { testEventBaseConnection } from './eventbase-extractor.js';
 export { readEventFeed } from './eventbase-feed.js';
 export { writeStoredFields } from './eventbase-write-turns.js';
-export { findEventBaseForkSource, forkEventBaseFromSource } from './eventbase-fork.js';
 export { clearInterceptorPrompts, runEventBaseReplyStep, searchEventBaseAsReply } from './eventbase-reply.js';
 export { packTimelineSortKey } from './eventbase-schema.js';
 export {
-    FAR_BEHIND_WINDOW_COUNT,
-    clearAutoSyncMarker,
     clearCachesForDeletedOrImportedCollection,
-    countWindowsBehind,
     ensureEventBaseIndexes,
-    getVectorizationTip,
     loadEventWindows,
     readEventBaseProgress,
-    stampAutoSyncMarker,
 } from './eventbase-store.js';
 export { windowsReadForExport } from './eventbase-window-record-core.js';
-export {
-    getAutoSyncWindowSize,
-    getChatAutoSyncStatus,
-    previewEventBaseRetrieval,
-} from './eventbase-workflow.js';
+export { previewEventBaseRetrieval } from './eventbase-workflow.js';
 export { formatStoryLine } from './eventbase-injection.js';
 export { setMemoryCutWarning } from './memory-cut-warning.js';
+export { setCompactionMeter } from './compaction.js';
+export { rebuildSummary } from './compaction-commit.js';
+export { MIN_THRESHOLD_GAP_PERCENT, compactionPercentsOf } from './compaction-core.js';
+export { forgetDeclinedChats } from './eventbase-pass-setup.js';
+export { DEFAULT_ROLLING_SUMMARY_PROMPT } from './rolling-summary-core.js';
 export { chineseScriptNameOf, getEventBaseExtractionPrompt } from './prompts-i18n.js';
 export { isStoryArcActive } from './story-arc-core.js';
 export { readEntityMerges, shownEntityRows } from './story-arc-entities.js';
@@ -77,6 +72,6 @@ export {
 export { linkEstimateText, linkPassChoices, storyArcPageMarkup, storyLinkPill, storyLinkStatusMarkup } from './story-arc-page-markup.js';
 export { hideStoryArcPage, showStoryArcPage, wireStoryArcPage } from './story-arc-page.js';
 export {
-    buildSummarizerInjection,
     refreshWorldInfoEntryDepthCache,
+    storedTopBlockOf,
 } from './summarizer-injection.js';

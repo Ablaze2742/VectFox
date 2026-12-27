@@ -38,6 +38,15 @@ export const RETIRED_SETTING_KEYS = Object.freeze([
     'summarize_timeout_ms',
     // The WebLLM embedding provider is gone: no Provider option offers it.
     'webllm_model',
+    // Auto-sync, Summarizer Injection and Ghosting have no switches: they run while VectFox is on, and a memory pass
+    // reads the chat when a reply's prompt is full enough (compaction_threshold_percent). Ghosting keeps no message
+    // verbatim and takes the read ones out at once, so it has no "keep recent" or batch size, and a pass reads in
+    // Vectorize Content's window size, so the auto-sync window setting is gone.
+    'summarizer_injection_enabled',
+    'eventbase_ghost_enabled',
+    'eventbase_ghost_keep_recent',
+    'eventbase_ghost_batch_size',
+    'eventbase_autosync_window_turns',
 ]);
 
 /** The log domains of `debug_domain` nothing reads any more, each with what replaced it. */

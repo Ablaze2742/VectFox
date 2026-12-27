@@ -1,63 +1,169 @@
 /**
- * Running EventBase over the open chat: auto-sync, one run at a time (runAutoSync), which src/index.js runs after chat
- * events and the reply step before a reply's prompt is built (runAutoSyncBeforeReply), and the Vectorize Content
- * dialog's runs (runEventBaseOnOpenChat).
+ * Running EventBase over the open chat: the memory pass, one run at a time (runAutoSync), which src/index.js runs after chat
+ * events, and the Vectorize Content dialog's runs (runEventBaseOnOpenChat).
+ *
+ * A pass reads the chat only when the last reply's prompt reached the threshold (compaction-core.js), reads the oldest
+ * unread messages until the unread ones left fit in the watermark, and commits (compaction-commit.js): the boundary moves,
+ * the rolling summary updates, the recap is built and the pass record is saved. It runs in the background after the reply
+ * that crossed the threshold; a reply sent meanwhile waits for it (compaction.js, waitForRunningPass).
  */
 import { getCurrentChatId } from '../../sillytavern/chat.js';
 import { is_send_press } from '../../sillytavern/generation.js';
 import { log } from '../../sillytavern/log.js';
-import { storyMessages } from '../../shared/chat-messages.js';
+import { openChatStoryOrder, storyMessages } from '../../shared/chat-messages.js';
 import { getChatUUID } from '../../shared/collection-ids.js';
 import { isVectFoxEnabled } from '../../shared/feature-gate.js';
 import { isInvalidModelConfigError, notifyInvalidModel } from '../../shared/model-config-notifier.js';
 import { progressTracker } from '../../shared/progress-tracker.js';
-import { describeRunEnd, describeRunSteps, settleWithinRun, startTimedRun } from '../../shared/timed-run.js';
 import { isBackendAvailable } from '../vector-backend/index.js';
+import { commitPass, rebuildRecap } from './compaction-commit.js';
+import { compactionPercentsOf, decidePass, describeTooBig, watermarkRange } from './compaction-core.js';
+import { findPassRecord, measurementOf, runTrackedPass } from './compaction.js';
 import { collectionInUse, showNoCollectionInUse } from './eventbase-chat-collections.js';
+import { prepareChatForPass } from './eventbase-pass-setup.js';
 import { pauseCollectionAutoSync } from './eventbase-store.js';
 import {
-    EVENT_WINDOWS_UNREAD, SLOW_EXTRACTION_ADVICE, countUnfinishedWindows, getAutoSyncWindowSize, notifyUnfinishedWindows,
-    runEventBaseIngestion,
+    EVENT_WINDOWS_UNREAD, countUnfinishedWindows, getAutoSyncWindowSize, getChatAutoSyncStatus, notifyUnfinishedWindows, runEventBaseIngestion,
 } from './eventbase-workflow.js';
+import { tokenCounterOf } from './prompt-counts.js';
 
-/** Chats already told that auto-sync left windows undone, so a failing provider does not toast on every turn. */
+/** Chats already told that a pass left windows undone, so a failing provider does not toast on every pass. */
 const chatsWarnedOfUnfinishedWindows = new Set();
 
-/**
- * Chats already told that auto-sync stopped before a reply, until a run before a reply finishes in time, so an
- * extraction model always slower than the Retrieval timeout says it once.
- */
-const chatsToldOfStopBeforeReply = new Set();
+/** Chats already told that what VectFox does not manage fills the prompt by itself (describeTooBig). */
+const chatsToldOfTooBigPrompt = new Set();
 
-/** What starts the auto-sync a reply runs before its prompt is built (runAutoSyncBeforeReply). */
-const BEFORE_REPLY_TRIGGER = 'BEFORE_REPLY';
+/** Chats already told that the rolling summary failed, until a summary succeeds. */
+const chatsToldOfSummaryFailure = new Set();
 
-/** The timed run of auto-sync before a reply, as its messages name it (describeRunEnd). */
-const AUTO_SYNC_RUN_NAME = 'Auto-sync';
-
-/** What starts an auto-sync that shows no popup: the user's own message and a reply on its way, so never mid-generation. */
-const TRIGGERS_WITHOUT_POPUP = new Set(['MESSAGE_SENT', BEFORE_REPLY_TRIGGER]);
-
-/**
- * The auto-sync run going on, which any auto-sync asked for meanwhile joins, so two runs never read the chat at once:
- * its end, and its timed run when it runs before a reply.
- * @type {{ending: Promise<void>, run: import('../../shared/timed-run.js').TimedRun|null}|null}
- */
+/** The pass going on, which any pass asked for meanwhile joins, so two runs never read the chat at once. */
 let autoSyncRunGoingOn = null;
 
+/** The messages a count of tokens is taken of at a time, so a long chat does not start a thousand counts at once. */
+const TOKEN_COUNT_BATCH = 50;
+
+/** Each message's tokens, by the tokenizer the last reply was measured with. */
+async function tokensOfMessages(messages, isChatCompletion) {
+    const count = tokenCounterOf(isChatCompletion);
+    const tokens = [];
+    for (let start = 0; start < messages.length; start += TOKEN_COUNT_BATCH) {
+        const batch = messages.slice(start, start + TOKEN_COUNT_BATCH);
+        tokens.push(...await Promise.all(batch.map(message => count(String(message?.mes ?? '')))));
+    }
+    return tokens;
+}
+
 /**
- * Auto-sync: runs EventBase over the open chat's new windows when the chat's collection in use (collectionInUse) has
- * auto-sync on. With none in use it writes nothing, and while one of the chat's collections has auto-sync on, it says
- * so in red for each message (D18 of vectfox-multi-collection-per-chat.md). A model the provider no longer knows turns
- * auto-sync off for the collection in use, with one notice, so it stops failing on every message.
+ * The messages the next pass would read: the unread messages after the boundary, less the tail that fits in the watermark.
+ *
+ * @param {object} settings - VectFox settings
+ * @param {{isChatCompletion: boolean, room: number}} measurement
+ * @param {number} startIndex - The first unread story message, counted from 0: where the boundary's message ends
+ * @returns {Promise<number>} How many messages from startIndex the pass reads
+ */
+async function readCountOf(settings, measurement, startIndex) {
+    const { watermarkPercent } = compactionPercentsOf(settings);
+    const messageTokens = await tokensOfMessages(storyMessages().slice(startIndex), measurement.isChatCompletion);
+    return watermarkRange({ messageTokens, watermarkTokens: measurement.room * watermarkPercent / 100 }).readCount;
+}
+
+/** Say once a chat that the rolling summary failed, until a summary succeeds; and forget it once one does. */
+function noticeSummaryOutcome(uuid, isSummaryFailed) {
+    if (!isSummaryFailed) {
+        chatsToldOfSummaryFailure.delete(uuid);
+        return;
+    }
+    if (chatsToldOfSummaryFailure.has(uuid)) return;
+    chatsToldOfSummaryFailure.add(uuid);
+    globalThis.toastr?.warning(
+        'The pass committed its messages, but the rolling summary failed, so the previous summary stays and the next pass summarizes from there. Check the EventBase model on the Core page.',
+        'VectFox: rolling summary',
+        { timeOut: 15000, extendedTimeOut: 5000 },
+    );
+}
+
+/** Pause the collection in use, when a model the provider no longer knows ended a run, with the one notice. */
+function pauseForInvalidModel(error, settings, uuid) {
+    notifyInvalidModel(error.message);
+    const collection = collectionInUse(settings, { chatUUID: uuid }).collection;
+    if (collection) pauseCollectionAutoSync(collection.registryKey);
+}
+
+/**
+ * Read a pass's messages and commit it.
+ *
+ * @param {object} pass
+ * @param {object} pass.settings - VectFox settings
+ * @param {string} pass.uuid - The chat's UUID
+ * @param {object|null} pass.collection - The collection in use; none before the chat's first pass, which makes it
+ * @param {number} pass.endAtMessage - The message the pass ends at, from 1, in the window that holds it
+ * @param {number} pass.windowSize
+ * @param {AbortSignal} pass.signal - Stops the pass: its Cancel button, or the chat changing
+ */
+async function readAndCommit({ settings, uuid, collection, endAtMessage, windowSize, signal }) {
+    let result;
+    try {
+        result = await runEventBaseIngestion({
+            messages: storyMessages(),
+            chatUUID: uuid,
+            settings,
+            isAutoSync: true,
+            // The collection in use, resolved above. Left to itself, ingestion builds the ID from the live character
+            // name, which in a group chat is whoever speaks this turn, so each speaker would get a collection of their
+            // own that nothing reading the collection in use ever sees (Doc/technical/collection_helper.md, collectionInUse).
+            collectionIdOverride: collection?.collectionId ?? null,
+            endAtMessage,
+            // A pass reads in Vectorize Content's window size, with no overlap.
+            windowSizeOverride: windowSize,
+            windowOverlapOverride: 0,
+            abortSignal: signal,
+        });
+    } catch (error) {
+        // The collection's events, which its record left windows to, could not be read: the next pass tries again.
+        if (error?.code === EVENT_WINDOWS_UNREAD) {
+            log.warn(`[AutoSync] ${error.message} The listing met: ${error.problem}`);
+            return;
+        }
+        // Thrown on, the error would reach no one who can act, and every pass would fail again.
+        if (isInvalidModelConfigError(error)) {
+            pauseForInvalidModel(error, settings, uuid);
+            return;
+        }
+        throw error;
+    }
+    log.lifecycle(`[AutoSync] runEventBaseIngestion result: ${result.eventsExtracted} events from ${result.windowsProcessed} windows, ${result.windowsSkipped ?? 0} skipped`);
+    log.trace('[AutoSync] runEventBaseIngestion result:', result);
+
+    if (signal.aborted) return;
+
+    if (countUnfinishedWindows(result) === 0) {
+        chatsWarnedOfUnfinishedWindows.delete(uuid);
+    } else if (!chatsWarnedOfUnfinishedWindows.has(uuid)) {
+        chatsWarnedOfUnfinishedWindows.add(uuid);
+        notifyUnfinishedWindows(result, 'The next pass sends them again.', { timeOut: 15000 });
+    }
+
+    const committing = collectionInUse(settings, { chatUUID: uuid }).collection;
+    if (!committing) return;
+    try {
+        const commit = await commitPass({ settings, collection: committing, signal, isProgressShown: settings.autosync_show_progress_modal === true });
+        if (commit.isCommitted) noticeSummaryOutcome(uuid, commit.isSummaryFailed);
+    } catch (error) {
+        if (isInvalidModelConfigError(error)) pauseForInvalidModel(error, settings, uuid);
+        else log.error('[AutoSync] Committing the pass failed, so nothing it read is taken out of the prompt:', error);
+    }
+}
+
+/**
+ * The pass: when the last reply's prompt reached the threshold and the reply that crossed it has arrived, read the oldest
+ * unread messages and commit. With none in use it writes nothing, and says so in red for each pass due. A model the
+ * provider no longer knows pauses the collection in use, with one notice, so it stops failing on every message.
  *
  * @param {object} settings - VectFox settings
  * @param {string|null} [triggerEvent] - The SillyTavern event that scheduled this sync
- * @param {import('../../shared/timed-run.js').TimedRun|null} [run] - Auto-sync before a reply's run, which tells its
- *   own end (runAutoSyncBeforeReply)
  * @returns {Promise<void>}
  */
-async function synchronizeChat(settings, triggerEvent = null, run = null) {
+async function synchronizeChat(settings, triggerEvent = null) {
     log.lifecycle(`[AutoSync] synchronizeChat: invoked (trigger=${triggerEvent || 'unknown'})`);
 
     if (!isVectFoxEnabled(settings)) {
@@ -77,183 +183,91 @@ async function synchronizeChat(settings, triggerEvent = null, run = null) {
         return;
     }
 
-    // Only the collection in use counts, with the auto-sync switch the AutoSync page shows for it: a flag left on
-    // another of the chat's collections, from another persona or backend, never writes.
+    // Is a pass due: the last reply's prompt at the threshold, and that reply in. Checked before the chat gets a collection,
+    // so a short chat never does. The range is not known yet, so it is asked for as a whole window.
+    const percents = compactionPercentsOf(settings);
+    const windowSize = getAutoSyncWindowSize(settings);
+    const measurement = await measurementOf(chatId);
+    const decide = (readCount, hasRecord) => decidePass({
+        measurement, chatId, thresholdPercent: percents.thresholdPercent, trigger: triggerEvent, hasRecord, readCount, windowSize,
+    });
+    const due = decide(windowSize, false);
+    if (!due.isStarting) {
+        log.verbose(`[AutoSync] No pass: ${due.reason}`);
+        return;
+    }
+
+    if (!(await prepareChatForPass(settings)).isReady) return;
     const inUse = collectionInUse(settings, { chatUUID: uuid, chatId });
-    const chatCollections = [...inUse.collections, ...inUse.lockedElsewhere];
-    log.verbose(`[AutoSync] uuid=${uuid}, in use: ${inUse.collection?.registryKey ?? inUse.reason}, `
-        + `autoSyncFlags=[${chatCollections.map(({ registryKey, isAutoSyncOn }) => `${registryKey}=${isAutoSyncOn}`).join(', ')}]`);
-    const activeCollection = inUse.collection;
-    if (!activeCollection) {
-        if (chatCollections.some(collection => collection.isAutoSyncOn)) showNoCollectionInUse(inUse, 'auto-sync wrote nothing for this message');
-        log.verbose(`[AutoSync] BAIL: no collection in use (${inUse.reason})`);
+    const collection = inUse.collection;
+    if (!collection && (inUse.collections.length || inUse.lockedElsewhere.length)) {
+        showNoCollectionInUse(inUse, 'the memory pass wrote nothing');
         return;
     }
-    if (!activeCollection.isAutoSyncOn) {
-        log.verbose(`[AutoSync] BAIL: auto-sync is off for ${activeCollection.registryKey}`);
+    if (collection?.isAutoSyncPaused) {
+        log.verbose(`[AutoSync] BAIL: the passes of ${collection.registryKey} are paused`);
         return;
     }
 
-    // Story order: a summary a message source answers for reads as the messages it stands for, so the chat's message
-    // numbers and its windows stay where they were when a summarizer replaces messages.
-    const messages = storyMessages();
-    log.verbose(`[AutoSync] calling runEventBaseIngestion: messages=${messages.length}`);
-    let result;
-    try {
-        result = await runEventBaseIngestion({
-            messages,
-            chatUUID: uuid,
-            settings,
-            isAutoSync: true,
-            // The collection in use, resolved above. Left to itself, ingestion builds the ID from the live character
-            // name, which in a group chat is whoever speaks this turn, so each speaker would get a collection of their
-            // own that nothing reading the collection in use ever sees (Doc/technical/collection_helper.md, collectionInUse).
-            collectionIdOverride: activeCollection.collectionId,
-            // No popup when the user's own message or a reply on its way started the sync: it shows after the reply.
-            suppressAutoSyncPopup: TRIGGERS_WITHOUT_POPUP.has(triggerEvent),
-            // Auto-sync reads its own windows (turns × 2) with no overlap, not the dialog's window size.
-            windowSizeOverride: getAutoSyncWindowSize(settings),
-            windowOverlapOverride: 0,
-            run,
-        });
-    } catch (error) {
-        // The collection's events, which its record left windows to, could not be read: the next turn tries again.
-        if (error?.code === EVENT_WINDOWS_UNREAD) {
-            log.warn(`[AutoSync] ${error.message} The listing met: ${error.problem}`);
-            return;
-        }
-        // Thrown on, the error would reach no one who can act, and auto-sync would fail again on every message.
-        if (isInvalidModelConfigError(error)) {
-            notifyInvalidModel(error.message);
-            pauseCollectionAutoSync(activeCollection.registryKey);
-            return;
-        }
-        throw error;
-    }
-    log.lifecycle(`[AutoSync] runEventBaseIngestion result: ${result.eventsExtracted} events from ${result.windowsProcessed} windows, ${result.windowsSkipped ?? 0} skipped`);
-    log.trace('[AutoSync] runEventBaseIngestion result:', result);
-
-    // A run before a reply that ended has told why itself. A model the provider refused, which ended it, still turns
-    // auto-sync off for the collection, with its sticky popup.
-    if (run && !run.isCurrent()) {
-        const failure = run.endReason()?.error;
-        if (isInvalidModelConfigError(failure)) {
-            notifyInvalidModel(failure.message);
-            pauseCollectionAutoSync(activeCollection.registryKey);
+    // What the pass reads: from the boundary up to the tail that fits in the watermark.
+    const previousRecord = collection ? findPassRecord(collection.registryKey) : null;
+    const startIndex = previousRecord ? openChatStoryOrder().places[previousRecord.chatIndex].end : 0;
+    const readCount = await readCountOf(settings, measurement, startIndex);
+    const decision = decide(readCount, Boolean(previousRecord));
+    if (decision.reason === 'too-big') {
+        if (!chatsToldOfTooBigPrompt.has(uuid)) {
+            chatsToldOfTooBigPrompt.add(uuid);
+            const text = describeTooBig(measurement, percents);
+            log.warn(`[AutoSync] ${text}`);
+            globalThis.toastr?.warning(text, 'VectFox', { timeOut: 20000, extendedTimeOut: 10000 });
         }
         return;
     }
-
-    if (countUnfinishedWindows(result) === 0) {
-        chatsWarnedOfUnfinishedWindows.delete(uuid);
-    } else if (!chatsWarnedOfUnfinishedWindows.has(uuid)) {
-        chatsWarnedOfUnfinishedWindows.add(uuid);
-        notifyUnfinishedWindows(result, 'Auto-sync sends them again with the next turn.', { timeOut: 15000 });
+    if (!decision.isStarting) {
+        log.verbose(`[AutoSync] No pass: ${decision.reason}`);
+        return;
     }
+    chatsToldOfTooBigPrompt.delete(uuid);
 
+    // The pass ends at the message just before the tail; its windows end at the one that holds it.
+    const endAtMessage = startIndex + readCount;
+    await runTrackedPass({ chatId, firstMessage: startIndex + 1, lastMessage: endAtMessage }, signal =>
+        readAndCommit({ settings, uuid, collection, endAtMessage, windowSize, signal }));
 }
 
 /**
- * Auto-sync, one run at a time: the run going on, or else a new one. src/index.js runs it after chat events. A run
- * before a reply whose time is up only finishes the insert it has on its way, so it is not joined: a new run starts
- * once it ends, and reads what it left (§3.7 of reply-search-steps-and-cancel.md).
+ * The memory pass, one run at a time: the run going on, or else a new one. src/index.js runs it after chat events.
  *
  * @param {object} settings - VectFox settings
  * @param {string|null} [triggerEvent] - The SillyTavern event that scheduled this sync
- * @param {{run?: import('../../shared/timed-run.js').TimedRun|null}} [options] - run: auto-sync before a reply's timed
- *   run (runAutoSyncBeforeReply)
  * @returns {Promise<void>}
  */
-export function runAutoSync(settings, triggerEvent = null, { run = null } = {}) {
-    const goingOn = autoSyncRunGoingOn;
-    if (goingOn && (!goingOn.run || goingOn.run.isCurrent())) return goingOn.ending;
-    const ending = (async () => {
-        if (goingOn) {
-            try {
-                await goingOn.ending;
-            } catch (_lateFailure) {
-                // EXPECTED: the run before a reply that is ending failed after its run ended, and settleWithinRun has
-                // logged that late failure.
-            }
-        }
-        await synchronizeChat(settings, triggerEvent, run);
-    })().finally(() => {
-        if (autoSyncRunGoingOn?.ending === ending) autoSyncRunGoingOn = null;
+export function runAutoSync(settings, triggerEvent = null) {
+    if (autoSyncRunGoingOn) return autoSyncRunGoingOn;
+    const ending = synchronizeChat(settings, triggerEvent).finally(() => {
+        if (autoSyncRunGoingOn === ending) autoSyncRunGoingOn = null;
     });
-    autoSyncRunGoingOn = { ending, run };
+    autoSyncRunGoingOn = ending;
     return ending;
 }
 
-/** Wait until no auto-sync is going on, a failed one logged. */
-async function waitForAutoSyncGoingOn() {
-    while (autoSyncRunGoingOn) {
-        try {
-            await autoSyncRunGoingOn.ending;
-        } catch (error) {
-            log.warn('[AutoSync] The run going on when the reply began failed, so the reply runs its own:', error);
-        }
-    }
-}
-
 /**
- * Tell how auto-sync before a reply ended before its work did: the step that failed, the steps still running at the
- * limit, or the auto-sync it was still waiting for. The console line gives every step's time; the yellow toast shows
- * once a chat until a run before a reply finishes in time. A model the provider refused gets its sticky popup instead
- * (synchronizeChat).
- *
- * @param {import('../../shared/timed-run.js').TimedRun} run
- * @param {{uuid: string|null, isWaitingForAnotherRun: boolean}} when - The chat, and whether the run was still waiting
- *   for an auto-sync going on
- */
-function tellStopBeforeReply(run, { uuid, isWaitingForAnotherRun }) {
-    const end = run.endReason();
-    const message = isWaitingForAnotherRun
-        ? `${AUTO_SYNC_RUN_NAME} stopped at its ${(run.timeLimitMs / 1000).toFixed(1)} s limit while it waited for the auto-sync already reading the chat, so it read nothing itself. ${SLOW_EXTRACTION_ADVICE}`
-        : describeRunEnd(run);
-    log.warn(`[AutoSync] ${message} The reply still goes out, with the messages auto-sync did not read in its prompt. Steps: ${describeRunSteps(run)}.`);
-    if (isInvalidModelConfigError(end?.error) || chatsToldOfStopBeforeReply.has(uuid)) return;
-    chatsToldOfStopBeforeReply.add(uuid);
-    globalThis.toastr?.warning(
-        `${message} The reply still goes out, with the messages auto-sync did not read in its prompt; auto-sync reads them after the reply.`,
-        'VectFox — auto-sync before the reply',
-        { timeOut: 15000, extendedTimeOut: 5000 },
-    );
-}
-
-/**
- * Auto-sync before a reply's prompt is built, so ghosting can take out the turn the user's message just settled:
- * auto-sync holds the latest turn back until a newer message comes, and the message just sent is that one. It runs in
- * a timed run of its own under the Retrieval timeout (§3.7 of reply-search-steps-and-cancel.md): it waits while an
- * auto-sync is going on, which read the chat without the message just sent, then runs with the run, whose steps are
- * its extraction calls and inserts. The reply waits for it no longer than the limit. When a step fails, or the limit
- * passes, the run stops: its extraction calls are cancelled, an insert on its way finishes with its window record, and
- * nothing else of it starts (tellStopBeforeReply says why). The messages it did not read stay in the prompt, and the
- * auto-sync after the reply reads them.
+ * The open chat's status (getChatAutoSyncStatus) with where the cycle of memory passes stands: how full the last reply's
+ * prompt was, as a share of 1 (lastFullness), and how many messages the last pass committed (lastPassMessageCount),
+ * each null before there is one. The AutoSync page and /vf-status read it.
  *
  * @param {object} settings - VectFox settings
- * @param {number} timeLimitMs - The run's limit, the Retrieval timeout
- * @returns {Promise<void>} Never rejects
+ * @param {{shouldProbeBackend?: boolean}} [options] - getChatAutoSyncStatus's
+ * @returns {Promise<object>}
  */
-export async function runAutoSyncBeforeReply(settings, timeLimitMs) {
-    const uuid = getChatUUID();
-    const run = startTimedRun({ name: AUTO_SYNC_RUN_NAME, timeLimitMs });
-    let isWaitingForAnotherRun = true;
-    const working = (async () => {
-        await waitForAutoSyncGoingOn();
-        isWaitingForAnotherRun = false;
-        // A run whose time went in the wait starts nothing.
-        if (!run.isCurrent()) return;
-        await runAutoSync(settings, BEFORE_REPLY_TRIGGER, { run });
-    })();
-    try {
-        await settleWithinRun(run, working, 'AutoSync');
-        chatsToldOfStopBeforeReply.delete(uuid);
-    } catch (error) {
-        if (run.endReason()) tellStopBeforeReply(run, { uuid, isWaitingForAnotherRun });
-        else log.warn('[AutoSync] Auto-sync before the reply failed, so the messages it did not read stay in the prompt:', error);
-    } finally {
-        run.end();
-    }
+export async function getChatPassStatus(settings, options) {
+    const status = await getChatAutoSyncStatus(settings, options);
+    if (!status.registryKey) return status;
+    return {
+        ...status,
+        lastFullness: (await measurementOf(getCurrentChatId()))?.fullness ?? null,
+        lastPassMessageCount: findPassRecord(status.registryKey)?.record.messagesCommitted ?? null,
+    };
 }
 
 /**
@@ -326,5 +340,23 @@ export async function runEventBaseOnOpenChat(settings, abortSignal = null, {
         progressTracker.complete(false, 'Chat changed during vectorization');
         throw new Error('Chat changed during vectorization');
     }
+    await commitAfterManualRun(settings, { isReadingAgain, abortSignal });
     return result;
+}
+
+/**
+ * What a manual run leaves for the memory pass's state. A run that reached past the boundary commits as a pass does, so
+ * what it read leaves the prompt; a run that read a stretch again rebuilds only the recap in the newest record, as its
+ * events changed, and leaves the summary alone. A stopped run commits nothing. Never fails the run.
+ */
+async function commitAfterManualRun(settings, { isReadingAgain, abortSignal }) {
+    if (abortSignal?.aborted || !isVectFoxEnabled(settings)) return;
+    const collection = collectionInUse(settings).collection;
+    if (!collection) return;
+    try {
+        if (isReadingAgain) await rebuildRecap(settings, collection);
+        else await commitPass({ settings, collection, signal: abortSignal, isProgressShown: true });
+    } catch (error) {
+        log.warn('[AutoSync] Committing what the run read failed, so it stays in the prompt until the next pass:', error);
+    }
 }

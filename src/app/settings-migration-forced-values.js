@@ -25,11 +25,11 @@
  */
 export const FORCED_SETTING_VALUES = Object.freeze([
     // AutoSync's counts and the place of VectFox's blocks, set once on every install from before VectFox 4.0.0 to the
-    // values that keep a provider's prompt cache whole: 15 recent events, 1 message kept verbatim, and every block in
-    // the chat at depth 2 (SillyTavern's extension_prompt_types.IN_CHAT is 1). Only the counts and the place: the
-    // switches that turn Summarizer Injection and ghosting on stay as the user left them.
+    // values that keep a provider's prompt cache whole: 15 recent events and every block in the chat at depth 2
+    // (SillyTavern's extension_prompt_types.IN_CHAT is 1). A push for "ghosting keeps 1 message verbatim" was listed
+    // here until that setting retired (eventbase_ghost_keep_recent, settings-migration-retired-settings.js): a push
+    // that stayed would write the key back.
     Object.freeze({ id: 'summarizer-injection-count-15', key: 'summarizer_injection_count', value: 15 }),
-    Object.freeze({ id: 'ghosting-keep-recent-1', key: 'eventbase_ghost_keep_recent', value: 1 }),
     Object.freeze({ id: 'injection-position-in-chat', key: 'position', value: 1 }),
     Object.freeze({ id: 'injection-depth-2', key: 'depth', value: 2 }),
     // EventBase's extraction prompt emptied once on every install from before VectFox 4.0.0, so extraction sends the

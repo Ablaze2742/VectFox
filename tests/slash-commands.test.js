@@ -16,7 +16,7 @@ const host = vi.hoisted(() => ({
     commands: new Map(),
     settings: { vectfox: {} },
     openDatabaseBrowser: vi.fn(),
-    getChatAutoSyncStatus: vi.fn(),
+    getChatPassStatus: vi.fn(),
     commandReturnOf: vi.fn(),
     logError: vi.fn(),
     setVectFoxEnabled: vi.fn(),
@@ -38,7 +38,7 @@ vi.mock('../src/features/database-browser/index.js', () => ({ openDatabaseBrowse
 vi.mock('../src/sillytavern/chat.js', () => ({ getCurrentChatId: () => host.chatId }));
 vi.mock('../src/features/eventbase/index.js', async () => ({
     READ_OUTCOME: (await vi.importActual('../src/features/eventbase/content-vectorizer-core.js')).READ_OUTCOME,
-    getChatAutoSyncStatus: host.getChatAutoSyncStatus,
+    getChatPassStatus: host.getChatPassStatus,
     searchEventBaseAsReply: host.searchEventBaseAsReply,
     syncOpenChat: host.syncOpenChat,
     vectorizeOpenChatStretch: host.vectorizeOpenChatStretch,
@@ -62,14 +62,14 @@ const FOUND = Object.freeze({
 
 const BEHIND = Object.freeze({
     state: 'partial', collectionId: 'vf_eventbase_c1', registryKey: 'qdrant:vf_eventbase_c1', collectionName: 'Harbor chat',
-    isAutoSyncOn: true, chatMessageCount: 40, commitBoundary: 38, unfinishedWindowCount: 0, vectorizationTip: 36, readMessageCount: 36,
+    isAutoSyncPaused: false, chatMessageCount: 40, commitBoundary: 38, unfinishedWindowCount: 0, vectorizationTip: 36, readMessageCount: 36,
 });
 
 beforeEach(() => {
     host.commands.clear();
     host.settings.vectfox = {};
     host.openDatabaseBrowser.mockReset().mockResolvedValue(undefined);
-    host.getChatAutoSyncStatus.mockReset().mockResolvedValue(BEHIND);
+    host.getChatPassStatus.mockReset().mockResolvedValue(BEHIND);
     host.commandReturnOf.mockReset().mockImplementation(async (returnAs, value, toText) => (returnAs === 'object' ? JSON.stringify(value) : toText(value)));
     host.logError.mockReset();
     host.setVectFoxEnabled.mockReset().mockImplementation(async isEnabled => {
@@ -119,24 +119,25 @@ describe('/vf-browser', () => {
 describe('/vf-status', () => {
     it('gives the open chat\'s status as JSON with return=object, read as the AutoSync page reads it', async () => {
         const answer = await host.commands.get('vf-status').callback({ return: 'object' }, '');
-        expect(host.getChatAutoSyncStatus).toHaveBeenCalledWith(host.settings.vectfox, { shouldProbeBackend: true });
+        expect(host.getChatPassStatus).toHaveBeenCalledWith(host.settings.vectfox, { shouldProbeBackend: true });
         expect(JSON.parse(answer)).toEqual({
-            isVectFoxOn: true, state: 'behind', collectionName: 'Harbor chat', isAutoSyncOn: true,
+            isVectFoxOn: true, state: 'behind', collectionName: 'Harbor chat', isAutoSyncPaused: false,
             messageCount: 40, readMessageCount: 36, unreadMessageCount: 4, failedWindowCount: 0,
+            lastFullness: null, lastPassMessageCount: null,
         });
     });
 
     it('asks the backend nothing while VectFox is off, as the AutoSync page does', async () => {
         host.settings.vectfox = { enabled: false };
         const answer = await host.commands.get('vf-status').callback({ return: 'object' }, '');
-        expect(host.getChatAutoSyncStatus).toHaveBeenCalledWith(host.settings.vectfox, { shouldProbeBackend: false });
+        expect(host.getChatPassStatus).toHaveBeenCalledWith(host.settings.vectfox, { shouldProbeBackend: false });
         expect(JSON.parse(answer).isVectFoxOn).toBe(false);
     });
 
     it('gives it back as return= asks, as one line for a toast', async () => {
         const answer = await host.commands.get('vf-status').callback({ return: 'toast-text' }, '');
         expect(host.commandReturnOf).toHaveBeenCalledWith('toast-text', expect.objectContaining({ state: 'behind' }), expect.any(Function));
-        expect(answer).toBe('VectFox is on. Collection in use: Harbor chat, auto-sync on. Chat: 40 messages, read: 36, not read: 4, failed windows: 0. Behind.');
+        expect(answer).toBe('VectFox is on. Collection in use: Harbor chat. Chat: 40 messages, read: 36, not read: 4, failed windows: 0. Messages wait for the next pass.');
     });
 });
 

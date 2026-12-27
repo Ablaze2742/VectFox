@@ -7,7 +7,7 @@
 - [Database Browser](#database-browser)
 - [Text Cleaning](#text-cleaning)
 - [Query Tester](#query-tester)
-- [Summarizer preview](#summarizer-preview)
+- [Summary and recap preview](#summary-and-recap-preview)
 
 ## Database Browser
 
@@ -31,10 +31,10 @@ It runs the same search a reply runs, with your settings and collections, and sh
 
 Nothing goes into your chat or your prompt. But it's the real search, so it makes the same model calls a reply does: your embedding model, and StoryArc or Agent Mode when one is on.
 
-## Summarizer preview
+## Summary and recap preview
 
-**Summarizer preview** shows the exact block of newest events that [Summarizer Injection](recent-memory.md#summarizer-injection) would put in the prompt this turn, without putting it in. Press **Preview block** on the **Checks** card.
+**Summary and recap preview** shows the block at the top of the chat history, as the newest memory pass stored it: the rolling summary in its template, then the recap of the newest events. Press **Preview block** on the **Checks** card. It shows which message the pass ended at and how many messages it took out of the prompt, and puts nothing into it.
 
-It works even while Summarizer Injection is off, so you can see what it would add before you turn it on.
+Before the first pass, it says nothing would be injected yet, and why. [Recent memory and memory passes](recent-memory.md) explains the passes.
 
 [Back to the README](../../README.md)

@@ -90,7 +90,7 @@ Most memory extensions do 1 of 2 things, and both lose detail as the chat grows:
 
 So a rolling summary loses detail because it throws old content away to make room. Raw chunks lose it because the search breaks at scale. EventBase keeps every event forever, and the search decides which few the AI gets to see right now. Detail isn't squeezed. Only what doesn't matter right now is left out.
 
-The 1 thing a rolling summary gets right is that it always keeps the latest turns in front of the AI. VectFox does that too, with Summarizer Injection, without squeezing anything. [Recent memory and ghosting](recent-memory.md) explains it.
+The 1 thing a rolling summary gets right is that it always keeps the latest turns in front of the AI. VectFox does that too, with a recap of the newest events at the top of the prompt, beside a rolling summary that each memory pass updates, so a long chat stays small. [Recent memory and memory passes](recent-memory.md) explains it.
 
 ## What goes into the prompt
 

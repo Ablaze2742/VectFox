@@ -26,8 +26,8 @@ import {
     setEventBaseWindowsForExport,
 } from './features/collections/index.js';
 import {
-    clearCachesForDeletedOrImportedCollection, followCollectionInUse, noticeBranchWithoutCollection,
-    refreshWorldInfoEntryDepthCache, runAutoSync, runEventBaseReplyStep, setEventBaseListeners, setMemoryCutWarning,
+    DEFAULT_ROLLING_SUMMARY_PROMPT, clearCachesForDeletedOrImportedCollection, followCollectionInUse, noticeBranchWithoutCollection,
+    refreshWorldInfoEntryDepthCache, runAutoSync, runEventBaseReplyStep, setCompactionMeter, setEventBaseListeners, setMemoryCutWarning,
     windowsReadForExport,
 } from './features/eventbase/index.js';
 import { setLlmCallFinishedListener, setOwnRequestMarker } from './features/llm-provider/index.js';
@@ -293,27 +293,27 @@ const defaultSettings = {
     eventbase_timeout_ms: 60000,
     eventbase_window_size: 2,                     // Chat messages per extraction window
     eventbase_window_overlap: 0,                  // Window overlap to avoid edge cuts
-    // Independent auto-sync window, owned by the AutoSync tab. Expressed in TURNS
-    // (1 turn = 2 messages: 1 user + 1 AI reply); messageCount = turns * 2. Auto-sync
-    // uses this instead of eventbase_window_size, so its cadence is independent of the
-    // one-off Vectorize Content window. Range 1-20. Default 1 (most reactive).
-    eventbase_autosync_window_turns: 1,
-    // Settle/commit lag: when true, auto-sync does NOT extract the active (still-
-    // swipeable) last turn — it waits until a newer message supersedes it. Kills
-    // duplicate embeddings from re-rolls/swipes (only the kept, superseded turn is
-    // ever extracted) and cuts wasted extraction calls. ON by default and harmless:
-    // the held-back turn is always the newest message, so it is always inside ST's
-    // live context window already — retrieval never needs it. Manual Vectorize
-    // Content ignores this and still covers the whole chat. See
+    // Settle/commit lag: when true, a memory pass does NOT read the active (still-
+    // swipeable) last exchange, its 2 newest messages. Kills duplicate embeddings from
+    // re-rolls/swipes and keeps the newest turn verbatim in the prompt. ON by default and
+    // harmless: the held-back exchange is always inside ST's live context window already.
+    // Manual Vectorize Content ignores this and still covers the whole chat. See
     // InternalProject/Vectfox/plans/executed/autosync-settle-lag.md.
     eventbase_autosync_settle_lag: true,
-    // Summarizer Injection (Feature B): when enabled, inject the most recent N
-    // EventBase events (by source_window_end desc) into the prompt every turn,
-    // wrapped in <VectFoxSummarizer> tags — word-for-word-ish recent-turn memory,
-    // independent of semantic retrieval. Only meaningful with auto-sync active, so
-    // it lives on the AutoSync tab and forces the auto-sync window to 1 turn while on.
-    summarizer_injection_enabled: false,
-    summarizer_injection_count: 15,               // recent events to inject; range 1-50
+    // Memory passes (plans/compaction.md): VectFox reads the chat only when a reply's prompt fills a share of
+    // SillyTavern's room for it (Context Size less Response length), then takes everything it read out of the prompt
+    // and puts a rolling summary and a recap of the newest events at the top of the chat history. Auto-sync,
+    // Summarizer Injection and Ghosting have no switches: they run while VectFox is on.
+    compaction_threshold_percent: 75,             // start a pass when the last reply's prompt reached this % of the room; range 20-100
+    compaction_watermark_percent: 35,             // a pass leaves the unread messages under this % of the room; range 5-90, at least 10 points under the threshold
+    // The rolling summary each pass updates (src/features/eventbase/rolling-summary.js), on the EventBase model's
+    // connection. The defaults copy SillyTavern's Summarize extension where it has one.
+    rolling_summary_prompt: DEFAULT_ROLLING_SUMMARY_PROMPT,
+    rolling_summary_words: 200,                   // target summary length in words; range 25-1000
+    rolling_summary_response_length: 0,           // tokens the summary call may answer with; 0 = the EventBase model's Max output tokens; range 0-4096
+    rolling_summary_messages_per_call: 40,        // messages in each summary call; range 1-250
+    rolling_summary_template: '[Summary: {{summary}}]', // how the summary sits in the prompt
+    summarizer_injection_count: 15,               // recent events in the recap a pass builds; range 1-50
     // When on (default), each injected event also includes its structured fields
     // (cause, result, characters, locations, items, DateTime, concepts, keywords,
     // open_threads, message index) beneath the summary line. Off = summary only.
@@ -324,19 +324,6 @@ const defaultSettings = {
     // OLDEST overflow is dropped (most-recent always kept); the latest event is always
     // included even if it alone exceeds the cap. 0 = no cap. Default ~4-6.5k tokens.
     summarizer_injection_max_chars: 10000,
-    // Ghosting: when enabled AND Summarizer Injection is on, keep the most recent N
-    // messages verbatim and take the older already-vectorized messages out of the
-    // OUTGOING prompt only, every summary kept. The chat file + UI are untouched and the
-    // effect resets every generation (nothing to undo, branch-safe). Trades raw old
-    // context for token savings, leaning on EventBase memory (summarizer injection +
-    // semantic retrieval) for the messages taken out. "Keep last N" auto-scales to any
-    // chat length (the count taken out is tip − N), so a 50-reply and a 5000-reply chat
-    // use the same setting. Gated to Summarizer Injection because that forces auto-sync
-    // window=1, guaranteeing every message below the vectorization tip is extracted
-    // before it could be taken out.
-    eventbase_ghost_enabled: false,
-    eventbase_ghost_keep_recent: 1,               // recent messages kept verbatim; everything older that's vectorized is taken out. range 1-50 (Summarizer Injection's recent events cover the messages taken out)
-    eventbase_ghost_batch_size: 1,                // messages the take-out boundary moves by: 1 moves it every turn; above 1 it waits for a whole batch, so the prompt's opening stays the same for a provider's prompt cache. range 1-100
     eventbase_min_importance_store: 3,            // Drop events below this importance before storing
     eventbase_max_events_per_window: 3,           // Hard cap on events returned per LLM call
     eventbase_retrieval_top_k: 10,                // Events to retrieve per generation
@@ -738,6 +725,8 @@ jQuery(async () => {
     // A yellow toast with the Context Size to set when SillyTavern leaves the memory or Summarizer Injection block out of a
     // prompt it builds.
     setMemoryCutWarning();
+    // How full each reply's prompt is, which decides whether a memory pass starts after the reply.
+    setCompactionMeter();
 
     // Keep the ghosting WI-scan floor accurate: refresh the cached deepest per-entry World
     // Info scanDepth whenever the active books or WI settings change (off the hot path, so

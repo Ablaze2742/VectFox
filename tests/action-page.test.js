@@ -6,7 +6,7 @@
  * setVectFoxEnabled, which /vf-enable calls, runs the same on and off, the switch drawn to match; each button
  * opens its tool; each debug switch saves its own domain or setting; Purge and Clean up corrupted delete nothing until
  * the user confirms, and a Purge whose delete fails resets nothing; Clean up locks runs lock-cleanup.js
- * (lock-cleanup.test.js); the summarizer preview shows the block or why there is none.
+ * (lock-cleanup.test.js); the summary and recap preview shows the stored block and the pass that built it, or why there is none.
  */
 /* global document -- this file runs under the jsdom environment */
 
@@ -28,7 +28,7 @@ const host = vi.hoisted(() => ({
     openDatabaseBrowser: vi.fn(),
     openDiagnostics: vi.fn(),
     refreshHealthPill: vi.fn(),
-    buildSummarizerInjection: vi.fn(),
+    storedTopBlockOf: vi.fn(),
     refreshWorldInfoEntryDepthCache: vi.fn(),
     openTextCleaningDialog: vi.fn(),
     cleanUpLocks: vi.fn(),
@@ -45,7 +45,7 @@ vi.mock('../src/features/collections/index.js', () => ({ cleanupCorruptedCollect
 vi.mock('../src/features/database-browser/index.js', () => ({ openDatabaseBrowser: host.openDatabaseBrowser }));
 vi.mock('../src/features/diagnostics/index.js', () => ({ openDiagnostics: host.openDiagnostics, refreshHealthPill: host.refreshHealthPill }));
 vi.mock('../src/features/eventbase/index.js', () => ({
-    buildSummarizerInjection: host.buildSummarizerInjection,
+    storedTopBlockOf: host.storedTopBlockOf,
     clearInterceptorPrompts: host.clearInterceptorPrompts,
     openContentVectorizer: host.openContentVectorizer,
     refreshWorldInfoEntryDepthCache: host.refreshWorldInfoEntryDepthCache,
@@ -280,30 +280,34 @@ describe('Action page', () => {
         expect(host.cleanUpLocks).toHaveBeenCalledTimes(1);
     });
 
-    it('previews the summarizer block in a read-only box, and says when the injection is off', async () => {
-        host.buildSummarizerInjection.mockResolvedValue({ text: '<VectFoxSummarizer>\nA met B.\n</VectFoxSummarizer>', count: 1, requested: 20 });
+    it('previews the summary and recap block in a read-only box, naming the pass that built it', async () => {
+        host.storedTopBlockOf.mockReturnValue({ text: '[Summary: A met B.]\n\n<VectFoxSummarizer>\n- #4: A met B.\n</VectFoxSummarizer>', chatIndex: 12, committedAt: '2026-12-01T10:00:00.000Z', messagesCommitted: 24 });
         wireActionPage(settings, actions);
         $(`#${ID.previewSummarizer}`).trigger('click');
         await vi.waitFor(() => expect(host.noticePopup).toHaveBeenCalled());
         const [lines, { body, isWide }] = host.noticePopup.mock.calls[0];
-        expect(lines).toContainEqual({ text: 'Events this turn would inject:', name: '1' });
-        expect(lines).toContainEqual(expect.objectContaining({ text: 'Summarizer Injection is off. This is what turning it on would inject.' }));
+        expect(lines).toContainEqual({ text: 'Built by the pass at chat message:', name: '#12' });
+        expect(lines).toContainEqual({ text: 'Messages that pass took out:', name: '24' });
         expect(body.tagName).toBe('TEXTAREA');
         expect(body.readOnly).toBe(true);
         expect(body.value).toContain('A met B.');
         expect(isWide).toBe(true);
     });
 
-    it('says why the summarizer preview has nothing, the backend\'s error included', async () => {
-        settings.summarizer_injection_enabled = true;
-        host.buildSummarizerInjection.mockResolvedValue({ text: '', count: 0, reason: 'backend-error', error: 'ECONNREFUSED' });
+    it('says why the preview has nothing: no pass has run, or the one route\'s words for a chat with no collection in use', async () => {
+        host.storedTopBlockOf.mockReturnValue({ text: '', reason: 'no-record' });
         wireActionPage(settings, actions);
         $(`#${ID.previewSummarizer}`).trigger('click');
-        await vi.waitFor(() => expect(host.noticePopup).toHaveBeenCalled());
-        const [lines, options] = host.noticePopup.mock.calls[0];
+        await vi.waitFor(() => expect(host.noticePopup).toHaveBeenCalledTimes(1));
+        let [lines, options] = host.noticePopup.mock.calls[0];
         expect(lines).toContainEqual({ text: 'Nothing would be injected this turn.' });
-        expect(lines).toContainEqual({ text: 'The vector backend did not answer:', name: 'ECONNREFUSED' });
-        expect(lines.some(line => line.icon)).toBe(false);
+        expect(lines).toContainEqual({ text: 'No pass has run in this chat yet, so there is no summary or recap.' });
         expect(options).toBeUndefined();
+
+        host.storedTopBlockOf.mockReturnValue({ text: '', reason: 'none-in-use', problem: 'No collection is in use in this chat.' });
+        $(`#${ID.previewSummarizer}`).trigger('click');
+        await vi.waitFor(() => expect(host.noticePopup).toHaveBeenCalledTimes(2));
+        [lines] = host.noticePopup.mock.calls[1];
+        expect(lines).toContainEqual({ text: 'No collection is in use in this chat.' });
     });
 });

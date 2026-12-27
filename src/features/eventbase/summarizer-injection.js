@@ -1,27 +1,27 @@
 /**
  * ============================================================================
- * SUMMARIZER INJECTION (Feature B)
+ * THE SUMMARY AND RECAP BLOCK, AND GHOSTING
  * ============================================================================
- * Injects the most recent N EventBase events into the prompt every turn,
- * independent of the semantic-retrieval injection. Sorted by source_window_end
- * descending, sliced to N, rendered chronologically, and wrapped in
- * <VectFoxSummarizer> tags. Provides "word-for-word-ish" memory of the last few
- * turns to complement (not replace) semantic retrieval.
+ * Two halves of what a memory pass leaves in the prompt (plans/compaction.md).
  *
- * Only meaningful when auto-sync is active (otherwise the EventBase collection
- * goes stale and "recent N" injects old data) — hence it lives on the AutoSync
- * tab and forces the auto-sync window to 1 turn while enabled.
+ * The recap is the most recent EventBase events, built once when a pass commits (buildSummarizerInjection), sorted by
+ * source_window_end descending, sliced to N, rendered oldest first and labelled with their message numbers as StoryArc
+ * labels its lines, wrapped in <VectFoxSummarizer> tags. The pass stores it on its record. Every reply puts the record's
+ * rolling summary and recap at the top of the chat history (setTopBlock), a block that changes only when a pass commits,
+ * so a provider's or llama.cpp's prompt cache reuses the start of the prompt between passes.
  *
- * Uses its OWN extension-prompt tag so it stacks cleanly with the semantic
- * EventBase injection (`*_eventbase`) instead of clobbering it.
+ * Ghosting takes the messages a pass committed out of the outgoing prompt (applyGhosting), up to the message holding the
+ * newest valid pass record, and nothing after it.
  *
- * It and ghosting read the chat's collection in use, from the one route every reader
- * asks (collectionInUse); with none in use, or the one in use paused, they read nothing
- * (D18 of vectfox-multi-collection-per-chat.md).
+ * Uses its OWN extension-prompt tag so it stacks cleanly with the semantic EventBase injection (`*_eventbase`) instead of
+ * clobbering it.
+ *
+ * It and ghosting read the chat's collection in use, from the one route every reader asks (collectionInUse); with none
+ * in use, or the one in use paused, they read nothing (D18 of vectfox-multi-collection-per-chat.md).
  * ============================================================================
  */
 
-import { setExtensionPrompt } from '../../sillytavern/prompt-injection.js';
+import { extension_prompt_types, setExtensionPrompt } from '../../sillytavern/prompt-injection.js';
 import { getContext } from '../../sillytavern/chat.js';
 import { getWorldInfoSettings, getSortedEntries } from '../../sillytavern/world-info.js';
 import { chatMessages, openChatStoryOrder } from '../../shared/chat-messages.js';
@@ -33,33 +33,52 @@ import { ON_STEP_FAILURE, RunEndedError, STEP_KINDS } from '../../shared/timed-r
 import { isMessageKnown, sourceMessageHashes } from './eventbase-message-hash.js';
 import { SUMMARIZER_PROMPT_TAG } from '../../shared/constants.js';
 import { isVectFoxEnabled } from '../../shared/feature-gate.js';
+import { topBlockTextOf } from './compaction-core.js';
+import { findPassRecord } from './compaction.js';
+import { STORY_LINE_NOTE, formatLabelledStoryLine, storyLinePosition } from './eventbase-injection.js';
 import { log } from '../../sillytavern/log.js';
 
 /**
- * Resolve recent events, format them, and inject (or clear) the summarizer slot.
- * Self-clears when disabled / no chat / no collection / no events, so calling it
- * unconditionally every turn is safe and keeps stale injections from lingering.
+ * Put the pass record's summary and recap at the top of the chat history, or clear the block when there is neither. It
+ * is an In chat block deeper than the chat, which SillyTavern places at the top of the chat history in both modes, so
+ * its depth is the number of messages left in the prompt's chat after ghosting, not the deepest depth it allows. Call it
+ * after applyGhosting.
  *
  * @param {object} settings - extension_settings.vectfox
- * @param {object|null} inUse - The chat's collection in use (collectionInUse), as the reply step resolved it
- * @param {import('../../shared/timed-run.js').TimedRun} run - The reply step's run for the read (runWithinTimeLimit):
- *   its listing is a step of it, and a build that settles once the run has ended leaves the slot as the reply step
- *   emptied it, as the reply went without it
- * @returns {Promise<{ injected: number, error?: string }>}
+ * @param {{summary?: string, recap?: string}|null} record - The newest valid pass record, null with none
+ * @param {number} messagesLeft - The messages left in the interceptor's chat array
+ * @returns {{isSet: boolean}}
  */
-export async function runSummarizerInjection(settings, inUse, run) {
-    const clear = () => setExtensionPrompt(SUMMARIZER_PROMPT_TAG, '', settings.position, settings.depth, false);
-
-    if (!settings?.summarizer_injection_enabled) { clear(); return { injected: 0 }; }
-
-    const { text, count } = await buildSummarizerInjection(settings, inUse, run);
-    if (!run.isCurrent()) {
-        log.lifecycle(`[Summarizer] The read's run ended (${run.endReason().kind}) with ${count} event(s) built: the reply went without them, so nothing is injected`);
-        return { injected: 0 };
+export function setTopBlock(settings, record, messagesLeft) {
+    const text = topBlockTextOf({ summary: record?.summary, recap: record?.recap, template: settings?.rolling_summary_template });
+    if (!text) {
+        setExtensionPrompt(SUMMARIZER_PROMPT_TAG, '', settings.position, settings.depth, false);
+        return { isSet: false };
     }
-    setExtensionPrompt(SUMMARIZER_PROMPT_TAG, text, settings.position, settings.depth, false);
-    if (count > 0) log.domain('injection', 'trace', `[Summarizer] Injected ${count} event(s) under ${SUMMARIZER_PROMPT_TAG}`);
-    return { injected: count };
+    setExtensionPrompt(SUMMARIZER_PROMPT_TAG, text, extension_prompt_types.IN_CHAT, Math.max(1, messagesLeft), false);
+    return { isSet: true };
+}
+
+/**
+ * The block at the top of the chat history as the next reply would send it, read from the newest valid pass record and
+ * not injected (the Action page's preview).
+ *
+ * @param {object} settings - extension_settings.vectfox
+ * @returns {{text: string, reason?: string, problem?: string, chatIndex?: number, committedAt?: string, messagesCommitted?: number}}
+ *   `reason` is set when there is no text: `no-chat`, a reason collectionInUse gives (`problem` saying why), `paused`
+ *   or `no-record`, a chat no pass has run in
+ */
+export function storedTopBlockOf(settings) {
+    const route = collectionInUse(settings);
+    if (route.reason === NOT_IN_USE_REASON.NO_CHAT) return { text: '', reason: 'no-chat' };
+    if (!route.collection) {
+        return { text: '', reason: route.reason, problem: noCollectionInUseText(route, 'the summary and recap read nothing') ?? undefined };
+    }
+    if (route.collection.isPaused) return { text: '', reason: 'paused' };
+    const found = findPassRecord(route.collection.registryKey);
+    if (!found) return { text: '', reason: 'no-record' };
+    const text = topBlockTextOf({ summary: found.record.summary, recap: found.record.recap, template: settings.rolling_summary_template });
+    return { text, reason: text ? undefined : 'no-record', chatIndex: found.chatIndex, committedAt: found.record.committedAt, messagesCommitted: found.record.messagesCommitted };
 }
 
 // Deepest per-entry WI `scanDepth` across the active world books. Entries can override the
@@ -142,12 +161,13 @@ function chatMessagesInMemory(storyOrder, isMessageRead) {
 }
 
 /**
- * Whether ghosting runs: its own switch, and Summarizer Injection's, which holds auto-sync at 1 turn.
+ * Whether ghosting runs: while VectFox is on and a valid pass record says how far the chat was read.
  * @param {object} settings - extension_settings.vectfox
+ * @param {object|null} passRecord - The newest valid pass record (findPassRecord)
  * @returns {boolean}
  */
-export function isGhostingOn(settings) {
-    return Boolean(settings?.eventbase_ghost_enabled && settings?.summarizer_injection_enabled);
+export function isGhostingOn(settings, passRecord) {
+    return isVectFoxEnabled(settings) && Boolean(passRecord);
 }
 
 /**
@@ -164,7 +184,7 @@ function ghostedCollectionOf(settings, inUse) {
 
 /**
  * Lists, once a page load, the windows the events of the collection ghosting goes by show (loadEventWindows), which
- * with its window record say which messages EventBase has read. Nothing while ghosting is off. The reply step awaits
+ * with its window record say which messages EventBase has read. Nothing while VectFox is off. The reply step awaits
  * it, in a run under the Retrieval timeout, before applyGhosting; a listing that fails leaves the record to answer
  * alone, so that turn takes out fewer messages.
  * @param {object} settings - extension_settings.vectfox
@@ -174,7 +194,7 @@ function ghostedCollectionOf(settings, inUse) {
  * @returns {Promise<void>}
  */
 export async function loadMessagesReadForGhosting(settings, inUse, run) {
-    if (!isGhostingOn(settings)) return;
+    if (!isVectFoxEnabled(settings)) return;
     const collection = ghostedCollectionOf(settings, inUse);
     if (!collection) return;
     // Every reader of the collection's windows shares the one listing, once a page load, so the run's end does not
@@ -198,10 +218,10 @@ export async function loadMessagesReadForGhosting(settings, inUse, run) {
  * events may not be in the recap.
  * @param {object} settings - extension_settings.vectfox
  * @param {object|null} [inUse] - The chat's collection in use (collectionInUse), as the reply step resolved it
- * @returns {((hash: string) => boolean)|null} null while ghosting is off or has no collection to go by
+ * @returns {((hash: string) => boolean)|null} null while VectFox is off or ghosting has no collection to go by
  */
 export function messagesReadForGhosting(settings, inUse = null) {
-    if (!isGhostingOn(settings)) return null;
+    if (!isVectFoxEnabled(settings)) return null;
     const collection = ghostedCollectionOf(settings, inUse);
     return collection ? messageReadCheckAsItStands(collection.registryKey) : null;
 }
@@ -233,29 +253,26 @@ function chatIndicesOfPrompt(prompt, chat, isToolCallingOn) {
 }
 
 /**
- * Ephemeral "ghosting": keep the most recent N messages verbatim and take ALL older
- * messages EventBase has read out of the OUTGOING prompt only. The chat array we get is
- * ST's interceptor working copy, so the saved chat + UI never change and the whole effect
- * resets on the next generation (nothing to un-ghost, branch-safe).
+ * Ephemeral "ghosting": take the messages a memory pass committed out of the OUTGOING prompt only, and keep none of them
+ * verbatim. The chat array we get is ST's interceptor working copy, so the saved chat + UI never change and the whole
+ * effect resets on the next generation (nothing to un-ghost, branch-safe).
  *
- * Boundary `cutoff`: `rollingCutoff = min(inMemoryInPrompt, chat.length - keepFloor)`,
- * snapped DOWN to a multiple of the batch size (`eventbase_ghost_batch_size`):
+ * Boundary `cutoff`: `min(inMemoryInPrompt, chat.length - keepFloor, committedInPrompt)`:
  *   - `inMemoryInPrompt` — the prompt's messages up to the last one with text that copies a chat
  *     message in memory: one whose story messages EventBase has read, each by its hash on the
  *     collection's window record or among the windows its events show (chatMessagesInMemory),
  *     each prompt message found by the chat message it copies (chatIndicesOfPrompt). It is asked
  *     of every message on every turn, so a message that left the chat after it was read, as
  *     Regenerate takes out the reply it redoes, changes nothing about the messages still in it.
- *   - `chat.length - keepFloor` — keeps the last `keepRecent` messages raw, with a hard
- *     floor of 1 so the current outgoing turn is NEVER taken out (even at keepRecent=0).
- *   - the snap — at a batch size above 1 the boundary moves only once a whole batch can
- *     go, so the prompt's opening stays byte-identical between moves and a provider's
- *     prompt cache can reuse it. The raw window then spans keepFloor to keepFloor +
- *     batch size - 1 messages. Snapping down only takes out fewer, so both bounds above hold.
+ *   - `chat.length - keepFloor` — the floor of 1 so the current outgoing turn is NEVER taken out, and World Info's
+ *     scan window, which stays.
+ *   - `committedInPrompt` — the prompt's messages up to and including the one holding the newest valid pass record (the
+ *     boundary), and no further. A message read after the boundary, by a pass still running or a manual run, stays until
+ *     a commit moves the boundary, so what the prompt opens with changes only when a pass commits.
  * The messages before the boundary are taken out, all but three kinds, which stay where they are: a summary a message
  * source answers for (D6 of InternalProject/Vectfox/plans/executed/vectfox-public-api.md), a message EventBase has not
  * read, as one edited after it was read, and a message that copies none of the chat's, as another extension's
- * interceptor adds. "Keep last N" auto-scales to any chat length.
+ * interceptor adds. With no valid pass record nothing is taken out.
  *
  * Taken out, not flagged: a message taken out of the array leaves no empty turn, which some chat-completion APIs
  * reject, and SillyTavern builds the prompt from whatever the interceptors leave, as Vector Storage takes messages out
@@ -263,38 +280,28 @@ function chatIndicesOfPrompt(prompt, chat, isToolCallingOn) {
  * a hole for a flagged message after a sent one, so flagged messages must run from the first, and a summary that stays
  * would end the run.
  *
- * Gated to Summarizer Injection, which holds auto-sync at 1 turn. Auto-sync reads a turn once a newer message comes, so
- * the user's message settles the turn before it, and the reply step waits for that read (runAutoSyncBeforeReply), at
- * most the Retrieval timeout, then takes which messages are read (messagesReadForGhosting) before the recap is built.
- * The windows its events show are listed once a page load, before the first turn ghosts (loadMessagesReadForGhosting).
- *
  * World Info safety: ST scans WI from this same chat array AFTER us, so the boundary is floored
- * to keep WI's full scan window raw (see worldInfoScanFloor) — keyword triggers keep firing
- * at any slider value, and ghosting auto-pauses if WI could scan the whole chat.
+ * to keep WI's full scan window raw (see worldInfoScanFloor) — keyword triggers keep firing,
+ * and ghosting auto-pauses if WI could scan the whole chat.
  *
  * @param {Array} chat - ST interceptor chat array (coreChat; the messages taken out are spliced from it)
  * @param {object} settings - extension_settings.vectfox
  * @param {object|null} [inUse] - The chat's collection in use (collectionInUse), as the reply step resolved it
  * @param {((hash: string) => boolean)|null} [isMessageRead] - Which messages EventBase has read, as the reply step took
  *   it (messagesReadForGhosting); with none given, as the collection stands now
+ * @param {{chatIndex: number}|null} [passRecord] - The newest valid pass record (findPassRecord): where the boundary is
  * @returns {{ takenOutCount: number, charsRemoved: number }}
  */
-export function applyGhosting(chat, settings, inUse = null, isMessageRead = null) {
-    if (!isGhostingOn(settings)) {
+export function applyGhosting(chat, settings, inUse = null, isMessageRead = null, passRecord = null) {
+    if (!isVectFoxEnabled(settings)) {
         return { takenOutCount: 0, charsRemoved: 0 };
     }
     let takenOutCount = 0;
     let charsRemoved = 0;
-    // The batch readout: set only on a turn that ghosts at a batch size above 1, null otherwise.
-    let keptVerbatimCount = null;
-    let messagesUntilNextBatch = null;
 
-    const keepRecent = Math.max(0, Math.floor(Number(settings.eventbase_ghost_keep_recent) || 0));
-    // A missing or unreadable batch size moves the boundary every turn, as 1 does.
-    const batchSize = Math.max(1, Math.floor(Number(settings.eventbase_ghost_batch_size) || 1));
     const collection = ghostedCollectionOf(settings, inUse);
 
-    if (collection && Array.isArray(chat) && chat.length > 0) {
+    if (isGhostingOn(settings, passRecord) && collection && Array.isArray(chat) && chat.length > 0) {
         // EventBase reads the story in story order, so the messages it read are mapped back to the chat.
         const storyOrder = openChatStoryOrder();
         const isInMemory = chatMessagesInMemory(storyOrder, isMessageRead ?? messageReadCheckOf(collection.registryKey));
@@ -305,26 +312,22 @@ export function applyGhosting(chat, settings, inUse = null, isMessageRead = null
         }
         // The prompt's messages up to the last one with text that copies a chat message in memory.
         let inMemoryInPrompt = 0;
+        // The prompt's messages up to the one holding the pass record, or the last copy of a message before it.
+        let committedInPrompt = 0;
         for (const [index, chatIndex] of chatIndices.entries()) {
             const place = chatIndex < 0 ? null : storyOrder.places[chatIndex];
             if (place && place.end > place.start && isInMemory[chatIndex]) inMemoryInPrompt = index + 1;
+            if (chatIndex >= 0 && chatIndex <= passRecord.chatIndex) committedInPrompt = index + 1;
         }
 
-        // keepFloor = how many recent messages stay raw no matter the slider:
+        // keepFloor = how many recent messages stay raw no matter what a pass read:
         //   - >= 1      → never take out the current outgoing turn (prompt is never left empty).
         //   - >= WI reach → never take out a message World Info will scan, so ghosting can't
-        //                   break keyword triggers at ANY slider value. If WI may scan the
-        //                   whole chat (uncapped min-activations), the floor is Infinity →
-        //                   cutoff clamps to 0 → ghosting takes nothing out this turn.
-        const keepFloor = Math.max(keepRecent, 1, worldInfoScanFloor());
-        const rollingCutoff = Math.max(0, Math.min(inMemoryInPrompt, chat.length - keepFloor));
-        // Snap down to the batch grid; at batch size 1 the boundary stays where it is.
-        const cutoff = Math.floor(rollingCutoff / batchSize) * batchSize;
-        // No readout while World Info could scan the whole chat: ghosting is paused, so no batch is coming.
-        if (batchSize > 1 && Number.isFinite(keepFloor)) {
-            keptVerbatimCount = chat.length - cutoff;
-            messagesUntilNextBatch = cutoff + batchSize - rollingCutoff;
-        }
+        //                   break keyword triggers. If WI may scan the whole chat (uncapped
+        //                   min-activations), the floor is Infinity → cutoff clamps to 0 →
+        //                   ghosting takes nothing out this turn.
+        const keepFloor = Math.max(1, worldInfoScanFloor());
+        const cutoff = Math.max(0, Math.min(inMemoryInPrompt, chat.length - keepFloor, committedInPrompt));
 
         // Before the boundary every message in memory goes, empty ones and hidden ones with tool calls too; a summary, a
         // message EventBase has not read, and a message that copies none of the chat's stay where they are.
@@ -345,25 +348,19 @@ export function applyGhosting(chat, settings, inUse = null, isMessageRead = null
         chat.splice(0, cutoff, ...staying);
     }
 
-    // Always publish the latest outcome while the feature is enabled — so the on-screen
-    // readout reflects "0 saved this turn" (e.g. EventBase has read nothing yet) instead of a
-    // stale value from an earlier generation.
+    // Always publish the latest outcome — so the on-screen readout reflects "0 saved this turn" (e.g. no pass has
+    // committed yet) instead of a stale value from an earlier generation.
     const approxTokens = Math.round(charsRemoved / 4); // rough 4-chars/token heuristic
-    window.VectFox_LastGhost = { takenOutCount, charsRemoved, approxTokens, at: Date.now(), batchSize, keptVerbatimCount, messagesUntilNextBatch };
+    window.VectFox_LastGhost = { takenOutCount, charsRemoved, approxTokens, at: Date.now() };
     if (takenOutCount > 0) {
-        const batchNote = keptVerbatimCount === null
-            ? ''
-            : `; batches of ${batchSize}: ${keptVerbatimCount} message(s) kept verbatim, ${messagesUntilNextBatch} message(s) until the next batch`;
-        log.domain('injection', 'lifecycle', `[Ghost] Took ${takenOutCount} message(s) EventBase has read out of the prompt — ~${charsRemoved} chars (~${approxTokens} tokens) saved${batchNote}`);
+        log.domain('injection', 'lifecycle', `[Ghost] Took ${takenOutCount} message(s) EventBase has read out of the prompt — ~${charsRemoved} chars (~${approxTokens} tokens) saved`);
     }
     return { takenOutCount, charsRemoved };
 }
 
 /**
- * Compute the would-be summarizer injection content WITHOUT injecting it. This is
- * the exact path runSummarizerInjection uses (resolve → listChunks → filter → sort
- * → slice → format) minus the `setExtensionPrompt` and the `enabled` gate, so the
- * Action page's Summarizer preview shows the real result even while the feature is off.
+ * Build the recap a pass stores on its record: the most recent events (resolve → listChunks → filter → sort → slice →
+ * format), without injecting anything.
  *
  * @param {object} settings - extension_settings.vectfox
  * @param {object|null} [inUse] - The chat's collection in use (collectionInUse), as the reply step resolved it
@@ -442,42 +439,29 @@ export async function buildSummarizerInjection(settings, inUse = null, run = nul
 }
 
 /**
- * Render events oldest→newest inside <VectFoxSummarizer> tags, one summary per
- * line, each tagged with its recency so the model knows how far back it is:
- * the most recent extracted turn is "(latest turn)", older ones "(N turns ago)".
- * When `fullDetail` is on, each event's structured fields are listed (indented)
- * beneath its summary — only the fields that actually have content.
+ * Render events oldest→newest inside <VectFoxSummarizer> tags, one summary per line, each labelled with its message
+ * number the way StoryArc labels its lines (`- #412: …`), under a header that says how to read the numbers. When
+ * `fullDetail` is on, each event's structured fields are listed (indented) beneath its summary — only the fields that
+ * actually have content. The labels are positions in the chat, not how many turns ago, as unread turns follow the recap
+ * between passes.
  * @param {Array<{text?: string, metadata?: object}>} events - newest-first (sorted desc)
  * @param {boolean} [fullDetail=false]
- * @returns {string}
+ * @param {number} [maxChars=0] - Cap on the lines' characters; the oldest overflow is dropped; 0 = no cap
+ * @returns {{text: string, count: number}}
  */
 function _format(events, fullDetail = false, maxChars = 0) {
-    // Recency rank by DISTINCT source_window_end (events is newest-first). A turn /
-    // window can yield multiple events (Max Events per Window), all sharing one
-    // source_window_end — they must share one label ("latest turn"), not be split
-    // into "latest", "2 turns ago", … by array position.
-    const rankByEvent = new Map();
-    let rank = 0;
-    let prevSwe;
-    for (const evt of events) { // newest-first
-        const swe = evt.metadata?.source_window_end;
-        if (rank === 0 || swe !== prevSwe) { rank++; prevSwe = swe; }
-        rankByEvent.set(evt, rank);
-    }
-
     // Build per-event blocks newest-first so the character budget keeps the MOST
     // recent events and drops the oldest overflow. The latest event is always
     // included (even if it alone exceeds the cap) so the block is never empty.
     const blocksNewestFirst = [];
     let used = 0;
     for (const evt of events) { // newest-first
-        const summary = _stripEventTypePrefix(evt.text || evt.metadata?.summary || '');
-        if (!summary) continue;
-        const r = rankByEvent.get(evt);
-        const label = r === 1 ? 'latest turn' : `${r} turns ago`;
-        const blockLines = [`(${label}) ${summary}`];
+        const metadata = evt.metadata || {};
+        const event = { ...metadata, text: evt.text || metadata.text || metadata.summary || '' };
+        if (!_stripEventTypePrefix(event.text)) continue;
+        const blockLines = [formatLabelledStoryLine(event, storyLinePosition(event) ?? '?')];
         if (fullDetail) {
-            for (const d of _detailLines(evt.metadata || {})) blockLines.push(`  ${d}`);
+            for (const d of _detailLines(metadata)) blockLines.push(`  ${d}`);
         }
         const block = blockLines.join('\n');
         if (maxChars > 0 && blocksNewestFirst.length > 0 && used + 1 + block.length > maxChars) break;
@@ -486,7 +470,7 @@ function _format(events, fullDetail = false, maxChars = 0) {
     }
 
     const body = blocksNewestFirst.slice().reverse().join('\n'); // render oldest→newest
-    return { text: `<VectFoxSummarizer>\n${body}\n</VectFoxSummarizer>`, count: blocksNewestFirst.length };
+    return { text: `<VectFoxSummarizer>\nThe newest recorded events, oldest → newest. ${STORY_LINE_NOTE}\n${body}\n</VectFoxSummarizer>`, count: blocksNewestFirst.length };
 }
 
 /**
