@@ -478,14 +478,11 @@ describe('the mark on VectFox\'s own requests, by the PublicAPI page\'s switch',
 function settingsStore() {
     return {
         enabled: true,
-        eventbase_ghost_enabled: true,
-        eventbase_ghost_keep_recent: 4,
-        eventbase_ghost_batch_size: 6,
-        summarizer_injection_enabled: true,
+        compaction_threshold_percent: 75,
+        compaction_watermark_percent: 35,
         summarizer_injection_count: 15,
         summarizer_injection_full_detail: false,
         summarizer_injection_max_chars: 10000,
-        eventbase_autosync_window_turns: 1,
         eventbase_autosync_settle_lag: true,
         openrouter_api_key: 'sk-or-made-up-lantern',
         chat_connection_profile_id: 'profile-lantern',
@@ -553,20 +550,20 @@ describe('the chat group and the settings snapshot (R1, §5.2)', () => {
         const api = globalThis.VectFox;
 
         const before = api.getSettingsSnapshot();
-        store.eventbase_ghost_batch_size = 10;
+        store.compaction_threshold_percent = 60;
         delete store.summarizer_injection_max_chars;
         const after = api.getSettingsSnapshot();
 
         expect(before).toEqual({
             ok: true,
             settings: {
-                enabled: true, ghostingEnabled: true, ghostingKeepRecent: 4, ghostingBatchSize: 6, summarizerInjectionEnabled: true,
-                summarizerInjectionCount: 15, summarizerInjectionFullDetail: false, summarizerInjectionMaxChars: 10000,
-                autoSyncWindowTurns: 1, autoSyncSettleLag: true, requestMarkEnabled: false, writeQuestionsSuppressed: false,
+                enabled: true, ghostingEnabled: true, summarizerInjectionEnabled: true, compactionThresholdPercent: 75,
+                compactionWatermarkPercent: 35, summarizerInjectionCount: 15, summarizerInjectionFullDetail: false,
+                summarizerInjectionMaxChars: 10000, autoSyncSettleLag: true, requestMarkEnabled: false, writeQuestionsSuppressed: false,
             },
         });
-        expect(after.settings).toMatchObject({ ghostingBatchSize: 10, summarizerInjectionMaxChars: null });
-        expect(before.settings.ghostingBatchSize).toBe(6);
+        expect(after.settings).toMatchObject({ compactionThresholdPercent: 60, summarizerInjectionMaxChars: null });
+        expect(before.settings.compactionThresholdPercent).toBe(75);
         expect(Object.isFrozen(before) && Object.isFrozen(before.settings)).toBe(true);
         expect(() => { before.settings.ghostingEnabled = false; }).toThrow(TypeError);
     });

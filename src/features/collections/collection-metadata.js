@@ -24,7 +24,9 @@ import { chatLocksOf, planCollectionLockCleanup } from './collection-lock-cleanu
  */
 const defaultCollectionMeta = {
     enabled: true,
-    autoSync: false,  // Per-collection auto-sync for chat vectorization
+    // Memory passes read a chat's collection in use whenever VectFox is on; true only after the provider refused the EventBase
+    // model, so a broken model does not fail on every pass, until the user presses Resume on the AutoSync page.
+    autoSyncPaused: false,
     // null = not set: getEffectiveScope() derives the scope from the collection ID.
     scope: null,
     displayName: null,
@@ -201,29 +203,28 @@ export function isCollectionEnabled(collectionId) {
 }
 
 // ============================================================================
-// AUTO-SYNC STATE (per-collection auto-sync for chat vectorization)
+// AUTO-SYNC PAUSE (memory passes of a chat's collection)
 // ============================================================================
 
 /**
- * Sets whether auto-sync is enabled for a collection
+ * Pauses or resumes the memory passes of a collection
  * @param {string} collectionId Collection identifier
- * @param {boolean} autoSync Whether auto-sync is enabled
+ * @param {boolean} isPaused Whether its passes are paused
  */
-export function setCollectionAutoSync(collectionId, autoSync) {
-    setCollectionMeta(collectionId, { autoSync: autoSync });
+export function setCollectionAutoSyncPaused(collectionId, isPaused) {
+    setCollectionMeta(collectionId, { autoSyncPaused: isPaused });
 }
 
 /**
- * Checks if auto-sync is enabled for a collection
+ * Checks if the memory passes of a collection are paused
  * @param {string} collectionId Collection identifier
- * @returns {boolean} Whether auto-sync is enabled (default: false)
+ * @returns {boolean} Whether they are paused (default: false)
  */
-export function isCollectionAutoSyncEnabled(collectionId) {
+export function isCollectionAutoSyncPaused(collectionId) {
     if (!collectionId) {
         return false;
     }
-    const meta = getCollectionMeta(collectionId);
-    return meta.autoSync === true;
+    return getCollectionMeta(collectionId).autoSyncPaused === true;
 }
 
 // ============================================================================

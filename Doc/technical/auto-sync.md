@@ -1,6 +1,8 @@
-# Auto-sync, and how EventBase knows what it read
+# Memory passes, and how EventBase knows what it read
 
 These are my notes on how EventBase keeps track of what it has read in a chat, for whoever works on its code. That record is what lets auto-sync read only the new turn, lets a stopped run pick up where it stopped, and keeps a message from being read twice. [Vectorizing a chat](../features/vectorizing.md) is the user's side of it, and which collection a chat reads is on [Collections, locks and routing](collection_helper.md).
+
+**Auto-sync is now the memory pass** ([recent-memory.md](../features/recent-memory.md) explains it for users, and `plans/compaction.md` is the plan). There is no switch: when a reply's prompt reaches the threshold, `synchronizeChat` runs a pass over the oldest unread messages, through the same windows, window record and start marker described here, ends it at a message (`endAtMessage`) and commits it (`compaction-commit.js`). So "auto-sync" below means "a memory pass's reading". The sections that follow say what replaced the switch, its backlog question and the Summarizer's 1-turn window.
 
 ## What's on this page
 
@@ -9,23 +11,22 @@ These are my notes on how EventBase keeps track of what it has read in a chat, f
 - [When a window fails](#when-a-window-fails)
 - [When a window is read again](#when-a-window-is-read-again)
 - [Where auto-sync starts](#where-auto-sync-starts)
-- [Turning auto-sync on far behind](#turning-auto-sync-on-far-behind)
+- [Starting a pass far behind](#starting-a-pass-far-behind)
 - [Waiting for the latest turn to settle](#waiting-for-the-latest-turn-to-settle)
 - [The 3 layers together](#the-3-layers-together)
 - [The count on the page](#the-count-on-the-page)
 - [The window size a collection keeps](#the-window-size-a-collection-keeps)
 - [What starts a run](#what-starts-a-run)
-- [The auto-sync status](#the-auto-sync-status)
-- [The switch](#the-switch)
+- [The pass status](#the-pass-status)
+- [Pausing and resuming](#pausing-and-resuming)
 - [Branches and checkpoints](#branches-and-checkpoints)
-- [Manual and automatic paths](#manual-and-automatic-paths)
 - [Custom events](#custom-events)
 - [Key files](#key-files)
 - [Things not to do](#things-not-to-do)
 
 ## How far a collection has read
 
-Each collection keeps its own pointer: how far EventBase has read its chat into it. It sits in the collection's record, beside its locks, its pause and its auto-sync switch.
+Each collection keeps its own pointer: how far EventBase has read its chat into it. It sits in the collection's record, beside its locks, its pause and its `autoSyncPaused` flag.
 
 It's per collection, not per chat, on purpose. 2 collections of 1 chat, on 2 backends or under 2 personas, never share a pointer, so locking one or the other never moves how far either has read.
 
@@ -156,7 +157,7 @@ The window record skips a window, of any size, once every message in it was read
 
 The start marker catches that. It's the first message auto-sync reads, and auto-sync's windows start right at it. So whatever window size stamped the marker, auto-sync never reads a message before it again, and never skips one after it.
 
-Like starting a fresh page in your notebook where you turned auto-sync on. Everything before that page is already written up, by whatever means.
+Like starting a fresh page in your notebook where the first pass began. Everything before that page is already written up, by whatever means.
 
 <details>
 <summary>The functions</summary>
@@ -165,10 +166,9 @@ They're in [eventbase-store.js](../../src/features/eventbase/eventbase-store.js)
 
 | Function | What it does |
 | --- | --- |
-| `stampAutoSyncMarker(registryKey, settings, options?)` | Called when the user turns auto-sync on, with the chat's collection in use, and again when the auto-sync window size changes, as turning Summarizer Injection on does. When the collection has events, the marker is `max(source_window_end) + 1`. When it's empty, it's the chat's length. `{ floor: 'chatLength' }` puts it at the chat's length whatever the coverage, which is the "Keep up from here" choice. The chat's length counts its messages with text in story order, as a run does |
+| `stampAutoSyncMarker(registryKey, settings, options?)` | Called by `prepareChatForPass` before a chat's first pass, with the chat's collection in use, where it has no marker. It isn't called again when `eventbase_window_size` changes: passes start at the marker or the boundary, so no re-stamp is needed. When the collection has events, the marker is `max(source_window_end) + 1`. When it's empty, it's the chat's length, or `options.emptyMarker` when given: `prepareChatForPass` passes 0, so the first pass reads from the chat's first message. `{ floor: 'chatLength' }` puts it at the chat's length whatever the coverage, which is the "Keep up from here" choice. The chat's length counts its messages with text in story order, as a run does |
 | `getAutoSyncMarker(registryKey)` | Read by `runEventBaseIngestion` to filter the window list. `undefined` when none is stamped: manual runs, and chats from before auto-sync |
 | `autoSyncFirstWindowStart(registryKey, step)` | Where auto-sync's windows start counting: the marker's place among windows of the step (`marker % step`), or 0 with no marker. The run's window list and quick exit, and the AutoSync page's status (`isChatFullyVectorized`), count from it, so 1 window starts at the marker |
-| `clearAutoSyncMarker(registryKey)` | Called when auto-sync is turned off, so turning it on later works out a fresh marker |
 | `capAutoSyncMarker(registryKey, messages, { windowSize, step, hashFn })` | Called by `runEventBaseIngestion` at the start of an auto-sync run, before its quick exit. When the chat got shorter than the marker, from deleted messages, or a summary no message source answers for, it moves the marker back to the chat's unread end and stores it: after the last message read, by the window record or the loaded events, among the chat's last `windowSize + step - 1` messages, which is the most auto-sync leaves unread while it keeps up. So auto-sync reads the turn it held back with the chat's new messages, instead of nothing until the chat grows past the old marker, and reads no message again |
 
 The windows come from `chatWindowsOf` in [eventbase-window-grid-core.js](../../src/features/eventbase/eventbase-window-grid-core.js), full windows only (`start + windowSize <= boundary`), and the filter is in [eventbase-workflow.js](../../src/features/eventbase/eventbase-workflow.js):
@@ -194,7 +194,7 @@ What it makes safe:
 
 1. You vectorize a chat at window size 2, with 2 messages. Window `[0-1]` is read, and its event has `source_window_end=1`.
 2. You reply, and now the chat has 10 messages.
-3. You change the window size to 4, then turn on auto-sync.
+3. You change the window size to 4, and the first pass starts.
 4. `stampAutoSyncMarker` reads the collection: `max(source_window_end)` is 1, so the marker is 2.
 5. The next trigger builds windows at size 4 from message 2 (`2 % 4`): `[2-5]`. `[6-9]` waits for the next turn, as [the latest turn settles](#waiting-for-the-latest-turn-to-settle) first.
 6. The filter keeps `[2-5]`, as 2 is at least 2. Messages 2 to 5 are read, and 0 and 1 aren't read again.
@@ -202,22 +202,16 @@ What it makes safe:
 
 </details>
 
-## Turning auto-sync on far behind
+## Starting a pass far behind
 
-Auto-sync catches up the whole gap, from the tip to now, on its next trigger. It doesn't start from now by default. For a big gap, that next trigger would be a surprise burst of LLM calls, so the switch asks first.
+A chat that has never had a pass, whatever its length, starts its first pass on the first reply whose prompt reaches the threshold. There is no backlog question: the first pass reads from message 0 (or from the marker, for a collection that has events), up to the watermark, in as many windows as that takes, with the progress panel when **Progress window** is on. Big passes run without asking.
 
 <details>
 <summary>Technical detail</summary>
 
-The switch's handler ([settings-panel.js](../../src/features/settings-panel/settings-panel.js), the `#VectFox_autosync_enabled` `input` event) does this:
-
-1. It counts the windows behind: `countWindowsBehind(commitBoundary, getVectorizationTip(status.registryKey), getAutoSyncWindowSize(settings))`, where `commitBoundary` is `status.commitBoundary`, the chat's length less the turn held back to settle. Counting only up to it keeps the turn left unread on purpose out of the backlog.
-2. At `FAR_BEHIND_WINDOW_COUNT` (5) windows or more, `choicePopup` asks **Catch up now**, **Keep up from here** or **Cancel**. Cancel and Escape leave auto-sync off.
-   - **Catch up now** runs `backfillCurrentChatWithProgress()` ([content-vectorizer.js](../../src/features/eventbase/content-vectorizer.js)), the Resume path with the progress panel, and the marker then lands at the tip it just moved.
-   - **Keep up from here** stamps `stampAutoSyncMarker(status.registryKey, settings, { floor: 'chatLength' })` and skips the backlog.
-3. Below 5, it turns on without asking, and the small gap is read on the next trigger.
-
-The catch-up reads at the collection's window size (`getCollectionWindowSize`), while auto-sync reads at `getAutoSyncWindowSize`. That's safe, because the marker and the tip go by message numbers: the catch-up moves the tip, the marker is stamped there, and auto-sync reads only windows from it on, at its own size. No fingerprint collides and nothing is read twice. TEST 016's phase 5 checks the `floor` choice.
+- `decidePass` ([compaction-core.js](../../src/features/eventbase/compaction-core.js)) says whether a pass starts: not before a measurement exists, not below the threshold, only after a reply (`MESSAGE_RECEIVED`), not when nothing is left to read, and not when the room is too small (`too-big`: the 2 held-back messages alone fill more than the watermark).
+- `watermarkRange` says how far to read: the oldest unread messages whose tokens leave the rest under the watermark, never into the 2 held-back ones. The pass reads at `getAutoSyncWindowSize(settings)`, the setting `eventbase_window_size` (2 by default, at least 2), overlap 0.
+- `prepareChatForPass` ([eventbase-pass-setup.js](../../src/features/eventbase/eventbase-pass-setup.js)) is what the first pass does before it reads: asks which collection when the chat has several and none in use, offers the fork on a branch, puts the collection in use, and stamps the marker. A chat the user turned a question down for isn't asked again while the page stays loaded, until **Resume** (`forgetDeclinedChats`).
 
 </details>
 
@@ -230,20 +224,20 @@ So auto-sync doesn't read the latest turn while it can still be swiped. It reads
 <details>
 <summary>Technical detail</summary>
 
-The Summarizer makes it worse without the wait, as it sets the window to 1 turn and turns auto-sync on. 1 function says where the committed part ends:
+A pass holds back a fixed 2 messages, the latest exchange (`SETTLE_LAG_MESSAGE_COUNT`). 1 function says where the committed part ends:
 
 ```js
 // src/features/eventbase/eventbase-workflow.js
 getCommitBoundary(messages, settings)
 //  settings.eventbase_autosync_settle_lag === false ? messages.length
-//  : max(0, messages.length - getAutoSyncWindowSize(settings))   // holds back 1 turn
+//  : max(0, messages.length - SETTLE_LAG_MESSAGE_COUNT)   // holds back the latest exchange
 ```
 
 - On an auto-sync run (`isAutoSync === true`), `runEventBaseIngestion` cuts its window list AND its quick exit to `messages.slice(0, commitBoundary)`. A manual Vectorize Content or catch-up ignores the wait and covers the whole chat.
 - `getChatAutoSyncStatus` checks `isChatFullyVectorized` against the same committed part, so "up to date" means every committed window is read, not the turn still settling. Otherwise the turn left unread on purpose would keep the status on Behind forever.
 - The swipes you don't keep only ever live on that last turn, past the boundary, so they never reach the window list, and a thrown-away reply leaves 0 embeddings. When you send the next turn, the one before falls inside the boundary and is read exactly once.
 - **It's on by default, and costs nothing in practice.** The turn held back is always the newest message, so it's always in SillyTavern's own context, and a search never needs it. A chat whose end was already read shows no gap, as the tip only grows. The design is in `InternalProject/Vectfox/plans/executed/autosync-settle-lag.md`.
-- **On the page**, a chat up to date but with 1 turn unread adds `· the latest turn waits to settle` to its counts, so green with a 1-turn gap reads as meant, not as a backlog. The count of windows behind, when the switch is turned on, stops at `status.commitBoundary`, so the turn held back isn't counted as backlog.
+- **On the page**, a chat up to date but with 1 turn unread adds `· the latest turn waits to settle` to its counts, so green with a 1-turn gap reads as meant, not as a backlog. 
 - **The 1 thing it means:** the last turn of a chat that's never continued is never read by auto-sync, as nothing comes after it. It's in the live context anyway, and a manual Vectorize Content reads it if you ever want it.
 
 </details>
@@ -259,7 +253,7 @@ getCommitBoundary(messages, settings)
 The tests:
 
 - TEST 014 in `tests/Eventbase-test.spec.js`, the window record.
-- TEST 015 in the same file, the marker as pure functions: a fresh collection gives `undefined`, a stamp reads back through the getter, the `>= marker` filter drops the windows before the marker and keeps those after, `start === marker` is kept, and `clearAutoSyncMarker` removes it cleanly. `tests/eventbase-autosync-marker.test.js` covers the windows built from the marker.
+- TEST 015 in the same file, the marker as pure functions: a fresh collection gives `undefined`, a stamp reads back through the getter, the `>= marker` filter drops the windows before the marker and keeps those after, `start === marker` is kept, and removing it with `writeEventBaseProgress(key, { autoSyncStartMarker: undefined })` works cleanly. `tests/eventbase-autosync-marker.test.js` covers the windows built from the marker.
 - `tests/eventbase-settle-lag.test.js`, the boundary's math, which runs in CI, and TEST 023 in the spec: a swipe on the open turn is never read, and the kept turn is read once a newer message comes.
 - `tests/eventbase-progress.test.js` for the pointer itself, `tests/eventbase-window-resend.test.js` for failed windows, `tests/eventbase-window-replacement.test.js` for windows read again, and `tests/eventbase-start-from-message.test.js` for a run from a later message.
 
@@ -306,39 +300,42 @@ A collection keeps the window size it was first read with, and Catch up reads it
 
 ## What starts a run
 
-2 things run on their own as you chat. `runAutoSync` runs auto-sync after a message. `runEventBaseReplyStep` runs before each reply, for the memory that goes into it. Searching never starts a read. Ghosting does: your message settles the turn before it, which auto-sync held back, so with Ghosting on the reply runs auto-sync beside its search and waits for it before Summarizer Injection, at most the **Retrieval timeout**. Then the turn's events are in the recap, and Ghosting can take the turn out. Both go through `runAutoSync`, 1 run at a time, so the chat is never read twice at once.
+2 things run on their own as you chat. `runAutoSync` runs a pass's check after each reply. `runEventBaseReplyStep` runs before each reply, for the memory that goes into it. Searching never starts a read. A reply sent while a pass runs waits for it (`waitForRunningPass`), with a notice that has a Cancel button.
 
 <details>
 <summary>Technical detail</summary>
 
 | Function | File | What it does |
 | --- | --- | --- |
-| `runAutoSync(settings, triggerEvent, { run })` | [eventbase-chat-sync.js](../../src/features/eventbase/eventbase-chat-sync.js) | Auto-sync, 1 run at a time: a call while a run goes on joins that run, else it starts one with the private `synchronizeChat`. A run before a reply whose time is up isn't joined, as it only finishes its insert on its way: a new run starts once it ends, and reads what it left |
-| `runAutoSyncBeforeReply(settings, timeLimitMs)` | eventbase-chat-sync.js | The reply step's auto-sync, with Ghosting on, in a timed run of its own, "Auto-sync", under `timeLimitMs`, the Retrieval timeout ([timed-run.js](../../src/shared/timed-run.js)). A run going on read the chat without the message just sent, so it waits while one goes on, then runs with no popup and the run, whose steps are each window's extraction call and each batch's insert. The reply waits no longer than the limit (`settleWithinRun`). At the limit or a failed step, the run ends: its calls are cancelled, an insert on its way finishes with its window record, nothing more starts, and the messages it didn't read stay in that prompt. It says why in a yellow toast, once a chat until a run before a reply finishes in time, with every step's time in the console (`tellStopBeforeReply`). A fault outside its steps is logged, and the reply goes on |
-| `synchronizeChat(settings, triggerEvent, run)` | eventbase-chat-sync.js | Auto-sync's coordinator. It goes by the collection in use ONLY: `collectionInUse(settings, { chatUUID, chatId })`, then its `isAutoSyncOn`, never a switch left on in another of the chat's collections. With none in use it writes nothing, and while one of the chat's collections has auto-sync on, it says so in red for each message (`showNoCollectionInUse`). Then it calls `runEventBaseIngestion` with `isAutoSync: true`, `collectionIdOverride` set to the collection in use's `collectionId`, `windowSizeOverride: getAutoSyncWindowSize(settings)` and `windowOverlapOverride: 0`, as auto-sync reads its own windows, its turns × 2 with no overlap. The collection override matters: it pins the run to the collection in use, so a group chat doesn't make a new collection per speaker each turn. A model the provider no longer knows turns auto-sync off for the collection in use (`pauseCollectionAutoSync`), also when it ended a run before a reply, which `synchronizeChat` reads from the run's end; any other end of that run its caller tells. `runAutoSync` runs it on SillyTavern's events (`MESSAGE_SENT`, `MESSAGE_RECEIVED` and so on) in [src/index.js](../../src/index.js), which schedule nothing while the master switch is off, and it checks the master switch itself (`isVectFoxEnabled`, [feature-gate.js](../../src/shared/feature-gate.js)) in case it went off during the debounce. `triggerEvent` keeps the popup quiet on `MESSAGE_SENT` and before a reply, during a generation |
-| `runEventBaseReplyStep(chat, settings, type)` | [eventbase-reply.js](../../src/features/eventbase/eventbase-reply.js) | The reply step, which SillyTavern's generation interceptor `vectfox_rearrangeChat` in [src/index.js](../../src/index.js) runs before the prompt is built (the manifest's `generate_interceptor`), beside LoreBase's pick. It runs the EventBase search, Summarizer Injection and ghosting, all 3 on the collection in use it asks `collectionInUse` for once, and says once, in red, when the chat has collections and none in use |
+| `runAutoSync(settings, triggerEvent)` | [eventbase-chat-sync.js](../../src/features/eventbase/eventbase-chat-sync.js) | 1 run at a time: a call while a run goes on joins that run, else it starts one with the private `synchronizeChat` |
+| `synchronizeChat(settings, triggerEvent)` | eventbase-chat-sync.js | The coordinator. It goes by the collection in use ONLY (`collectionInUse`), never a collection of the chat's that isn't. It asks `measurementOf` for the last reply's fullness, `decidePass` whether a pass starts, `prepareChatForPass` to get the chat ready, `watermarkRange` how far to read, then reads the windows through `runEventBaseIngestion` with `isAutoSync: true` and `endAtMessage`, inside `runTrackedPass`, and calls `commitPass` when the reading ended and wasn't stopped. A provider rejection of the model pauses the collection (`pauseCollectionAutoSync`) |
+| `commitPass({ settings, collection, signal })` | [compaction-commit.js](../../src/features/eventbase/compaction-commit.js) | Moves the boundary to the newest message every story message up to which is read (`nextBoundaryOf`), updates the rolling summary (`updateRollingSummary`), builds the recap (`buildSummarizerInjection`) and writes the pass record on the boundary message, saving the chat. All or nothing |
+| `waitForRunningPass()` | [compaction.js](../../src/features/eventbase/compaction.js) | `'none'`, `'finished'`, `'cancelled'` or `'stopped'`. Cancel stops the pass; SillyTavern's Stop ends the wait and leaves it |
+| `runEventBaseReplyStep(chat, settings, type)` | [eventbase-reply.js](../../src/features/eventbase/eventbase-reply.js) | The reply step, which SillyTavern's generation interceptor `vectfox_rearrangeChat` in [src/index.js](../../src/index.js) runs before the prompt is built (the manifest's `generate_interceptor`), beside LoreBase's pick. It waits for a running pass, runs the EventBase search, then Ghosting and the top block, all on the collection in use it asks `collectionInUse` for once, and marks the generation (`markReplyGeneration`) so its data measures the fullness |
 
 More on the reply step:
 
-- Every generation first empties the EventBase and Summarizer blocks (`clearInterceptorPrompts`), so a turn that puts in nothing never sends last turn's memory again.
-- Then it returns early on a quiet prompt (`isQuietPrompt` in [src/shared/last-generation-core.js](../../src/shared/last-generation-core.js): a quiet generation that isn't quiet-to-loud, whose caller builds its own prompt, D4 of the public API plan), when the master switch is off (`isVectFoxEnabled`), when no chat is open, or when the chat is shorter than `min_chat_length`. A quiet-to-loud generation, shown as a reply, and an impersonation both run the step.
-- With **Search memory on each reply** off (`should_search_eventbase_on_reply === false`), the reply has no search text, so it searches nothing and sends no memory block. Summarizer Injection and ghosting still run.
-- With Ghosting on, it starts `runAutoSyncBeforeReply` before the search and waits for it after, at most the Retrieval timeout, as auto-sync's run ends there and tells its own end. Then it lists the windows the events show (`loadMessagesReadForGhosting`, once a page load) and takes which messages EventBase has read (`messagesReadForGhosting`), before Summarizer Injection builds the recap. Ghosting goes by what it took, so a window auto-sync finishes while the recap is built stays in that prompt, as its events may not be in the recap.
+- Every generation first empties the EventBase and top-block slots (`clearInterceptorPrompts`), so a turn that puts in nothing never sends last turn's memory again.
+- Then it returns early on a quiet prompt (`isQuietPrompt` in [src/shared/last-generation-core.js](../../src/shared/last-generation-core.js)), when the master switch is off (`isVectFoxEnabled`), when no chat is open, or when the chat is shorter than `min_chat_length`. A quiet-to-loud generation and an impersonation both run the step.
+- With **Search memory on each reply** off, the reply searches nothing and sends no memory block. The top block and Ghosting still run.
+- **The fullness** is the reply prompt's tokens over the room, measured from SillyTavern's `GENERATE_AFTER_DATA` (`setCompactionMeter`, `markReplyGeneration`, `measurementOf` in compaction.js), and forgotten at a commit. A pass starts from the next `MESSAGE_RECEIVED` when it reached the threshold.
+- **Ghosting** takes the messages up to the boundary the newest pass record sets (`findPassRecord`, `applyGhosting(chat, settings, inUse, isMessageRead, passRecord)`), the ones the collection in use has read, keeping none verbatim but never the latest, a message World Info scans, or an unread one. With no record nothing is taken out. It goes by which messages were read when the reply step took it (`messagesReadForGhosting`), so a window read while a pass runs stays.
+- **The top block** (`setTopBlock`) is the summary in its template and the recap, in the Summarizer slot, IN_CHAT at the depth of the messages left after Ghosting.
 - SillyTavern passes the interceptor only the type, so `followGenerations` ([src/shared/last-generation.js](../../src/shared/last-generation.js)) keeps what `GENERATION_AFTER_COMMANDS` said of the last generation, for this step and LoreBase's pick.
-- The Query Tester runs the search outside this step, through `previewEventBaseRetrieval` with its `testMessage`, so it skips the master switch and debugging still works. It has a reply search's time limit.
+- The Query Tester runs the search outside this step, through `previewEventBaseRetrieval` with its `testMessage`, so it skips the master switch and debugging still works.
 
 </details>
 
-## The auto-sync status
+## The pass status
 
-The AutoSync page shows, for the chat open now, whether auto-sync is on and whether it's behind. The collection's auto-sync switch is saved in its record, under the registry key, and everything that reads or writes it has to use that key.
+The AutoSync page shows, for the chat open now, whether its passes are paused and how many messages wait for the next one. The pause is saved in the collection's record, under the registry key, as `autoSyncPaused`, and everything that reads or writes it has to use that key.
 
-That's the 1 rule here. The switch is read in 1 place, `describeChatCollections` in `eventbase-chat-collections.js`, which hands it on as `collectionInUse`'s `isAutoSyncOn` to the UI mirror (`refreshAutoSyncCheckbox`), the status (`getChatAutoSyncStatus`) and the engine that fires the read (`synchronizeChat`). It's written by the switch's handler, by `pauseCollectionAutoSync`, and by an import, which turns it off. All of them use `backend:id`, from `buildRegistryKey(collectionId, settings)` or `entry.registryKey`. One that wrote under the bare ID would write another record, which nothing reads: the switch would look saved, and still the popup would never fire and nothing would be read.
+That's the 1 rule here. The flag is read in 1 place, `describeChatCollections` in `eventbase-chat-collections.js`, which hands it on as `collectionInUse`'s `isAutoSyncPaused` to the UI mirror (`refreshAutoSyncCheckbox`), the status and the engine that fires the read (`synchronizeChat`). It is written by `pauseCollectionAutoSync` when the provider rejects the model, by Resume (`setCollectionAutoSyncPaused`), and by an import, which pauses it. All of them use `backend:id`.
 
 <details>
 <summary>The states</summary>
 
-`async getChatAutoSyncStatus(settings, { shouldProbeBackend = true })` in `src/features/eventbase/eventbase-workflow.js` reads the pointer of the chat's collection in use (`collectionInUse`), and makes 2 kinds of backend call:
+`async getChatAutoSyncStatus(settings, { shouldProbeBackend = true })` in `src/features/eventbase/eventbase-workflow.js`, which `getChatPassStatus` in eventbase-chat-sync.js adds `lastFullness` and `lastPassMessageCount` to (the workflow stays free of the tokenizer imports the measurement needs), reads the pointer of the chat's collection in use (`collectionInUse`), and makes 2 kinds of backend call:
 
 - **The events' listing**, `loadEventWindows`, every time. A listing that succeeds with its payload is kept for the page load. One that fails or comes back without payload isn't, so the next status lists again.
 - **The tip's probe**, `ensureVectorizationTip`, when no tip is known or the known one is far behind.
@@ -351,9 +348,9 @@ It gives 1 of:
 { state: 'no-chat' }
 { state: 'no-collection' }
 { state: 'none-locked', collections, noneInUseText }
-{ state: 'vectorization-ahead', collectionId, registryKey, collectionName, isAutoSyncOn, chatMessageCount, commitBoundary, unfinishedWindowCount, markerValue?, vectorizationTip, readMessageCount }
-{ state: 'partial',             collectionId, registryKey, collectionName, isAutoSyncOn, chatMessageCount, commitBoundary, unfinishedWindowCount, markerValue?, vectorizationTip?, readMessageCount }
-{ state: 'fully-vectorized',    collectionId, registryKey, collectionName, isAutoSyncOn, chatMessageCount, commitBoundary, unfinishedWindowCount: 0, markerValue?, vectorizationTip?, readMessageCount }
+{ state: 'vectorization-ahead', collectionId, registryKey, collectionName, isAutoSyncPaused, chatMessageCount, commitBoundary, unfinishedWindowCount, markerValue?, vectorizationTip, readMessageCount }
+{ state: 'partial',             collectionId, registryKey, collectionName, isAutoSyncPaused, chatMessageCount, commitBoundary, unfinishedWindowCount, markerValue?, vectorizationTip?, readMessageCount }
+{ state: 'fully-vectorized',    collectionId, registryKey, collectionName, isAutoSyncPaused, chatMessageCount, commitBoundary, unfinishedWindowCount: 0, markerValue?, vectorizationTip?, readMessageCount }
 ```
 
 `readMessageCount` is the tip when one is known, else the marker, else `null`.
@@ -377,48 +374,39 @@ It gives 1 of:
 - `vectfox:eventbase-synced`, after a run ends,
 - the master switch: off shows the paused status, on comes after the network start-up runs again.
 
-Each refresh also draws **Collection in use here** at the top of the Auto-sync card (`autoSyncCollectionMarkup`, on the in-use switcher): the chat's own collections, the one in use picked as the route gives it (`getChatAutoSyncStatus`'s registry key), "None in use here" while none is, several locked to the chat included, so each one can be picked, then New collection. A chat with no collection gets nothing. A choice puts it in use through `useChatCollection` and draws the page again (`bindCollectionInUse` in `autosync-collection-in-use.js`). New collection opens Vectorize Content on New collection and puts nothing in use. Opening a chat with collections and none in use says nothing: auto-sync says so in red for each message it doesn't write, while one of the chat's collections has it on. Opening a branch with no collection of its own, while its parent uses auto-sync, shows a yellow toast ([Branches and checkpoints](#branches-and-checkpoints)).
+Each refresh also draws **Collection in use here** at the top of the Memory passes card (`autoSyncCollectionMarkup`, on the in-use switcher): the chat's own collections, the one in use picked as the route gives it (`getChatAutoSyncStatus`'s registry key), "None in use here" while none is, several locked to the chat included, so each one can be picked, then New collection. A chat with no collection gets nothing. A choice puts it in use through `useChatCollection` and draws the page again (`bindCollectionInUse` in `autosync-collection-in-use.js`). New collection opens Vectorize Content on New collection and puts nothing in use. Opening a chat with collections and none in use says nothing: auto-sync says so in red for each message it doesn't write, while one of the chat's collections has it on. Opening a branch with no collection of its own, while its parent uses auto-sync, shows a yellow toast ([Branches and checkpoints](#branches-and-checkpoints)).
 
-While the master switch is off, `refreshAutoSyncCheckbox` passes `shouldProbeBackend: false`, so nothing calls the backend: no listing, no probe. Every state with a collection shows the paused status then, and the counts leave out that the latest turn waits to settle. It still runs on a chat change, so the switch matches the chat, as the Summarizer Injection switch reads it.
+While the master switch is off, `refreshAutoSyncCheckbox` passes `shouldProbeBackend: false`, so nothing calls the backend: no listing, no probe. Every state with a collection shows the paused status then, and the counts leave out that the latest turn waits to settle. It still runs on a chat change.
 
 `autoSyncStatusMarkup` in [autosync-page-markup.js](../../src/features/settings-panel/autosync-page-markup.js) builds each status from the states:
 
-| State | Auto-sync switch saved | Lock | Switch shows | Tone | Status |
-| --- | --- | --- | --- | --- | --- |
-| `no-chat` | | | off | warning | "No chat open." |
-| `no-collection` | | | off | warning | "Not vectorized yet. Turning auto-sync on starts it." |
-| `no-collection`, a branch or a checkpoint | | | off | warning | "This chat is a branch of "*parent*", a new story to VectFox. It isn't vectorized yet, so auto-sync doesn't run here. Turning auto-sync on starts it." ([Branches and checkpoints](#branches-and-checkpoints)) |
-| `none-locked` | | none of the chat's in use | off | warning | The route's words (`noneInUseText`), like "No collection is in use in this chat, so EventBase reads and writes nothing here. Choose one above." |
-| a collection, master switch off | any | any | on if saved and locked | plain | "Paused while VectFox is off." and the counts |
-| a collection | off, or no lock | | off | plain | "Off for this chat." and the counts |
-| `vectorization-ahead` | on | locked | on | warning | "This chat is shorter than what EventBase read.", the counts, what happened, and what auto-sync, ghosting and Sync chat do now |
-| `partial`, with failed windows | on | locked | on | warning | "N windows failed and hold no events. Resume in Vectorize Content sends them again." and the counts |
-| `partial` | on | locked | on | warning | "Behind. The next auto-sync catches up." and the counts |
-| `fully-vectorized` | on | locked | on | success | "Up to date." and the counts |
+| State | Paused | Tone | Status |
+| --- | --- | --- | --- |
+| `no-chat` | | warning | "No chat open." |
+| `no-collection` | | warning | "Not vectorized yet. The first memory pass starts it." |
+| `no-collection`, a branch or a checkpoint | | warning | "This chat is a branch of "*parent*", a new story to VectFox. Its first memory pass offers to fork the parent's events or read it from scratch." |
+| `none-locked` | | warning | The route's words (`noneInUseText`), like "No collection is in use in this chat, so EventBase reads and writes nothing here. Choose one above." |
+| a collection, master switch off | any | plain | "Paused while VectFox is off." and the counts |
+| a collection | yes | warning | "Paused for this chat.", the counts and the Resume row |
+| `vectorization-ahead` | no | warning | "This chat is shorter than what EventBase read.", the counts, what happened, and what passes, Ghosting and Sync chat do now |
+| `partial`, with failed windows | no | warning | "N windows failed and hold no events. Resume in Vectorize Content sends them again." and the counts |
+| `partial` | no | success | "Messages wait for the next pass." and the counts |
+| `fully-vectorized` | no | success | "Nothing waits for a pass." and the counts |
 
-The counts line reads `Chat: N messages · vectorized: M messages` when the chat's count is known, the second part when the tip or the marker is, and `Chat: N messages · read: M messages` on `vectorization-ahead`. An up-to-date chat whose newest turn is waiting to settle adds `· the latest turn waits to settle`.
+The counts line reads `Chat: N messages · read: M messages`, then `last prompt: P% of the room (a pass starts at T%)` and `last pass: K messages` once there are such, and `· the latest turn waits to settle` for an up-to-date chat whose newest turn is held back.
 
 </details>
 
-## The switch
+## Pausing and resuming
 
-Turning **Auto-sync this chat** on finds the collection first, asking which one when none is in use, and catches up the gap. Turning it off turns off auto-sync and nothing else. The collection's lock stays, because the lock is what the search reads, and turning off auto-sync must not make the chat forget its memory.
+There is no switch to turn passes on or off: they run while VectFox is on. The 1 thing that stops them for a chat is the provider rejecting the EventBase model. Then `pauseCollectionAutoSync` sets the collection's `autoSyncPaused`, a toast says why, and no pass starts for it. **Resume** on the AutoSync page clears the flag (`setCollectionAutoSyncPaused(registryKey, false)`) and forgets the chats whose question was turned down (`forgetDeclinedChats`), so the next full reply starts a pass again. Fixing the model comes first, on the ChatHistory page.
 
 <details>
 <summary>Technical detail</summary>
 
-| Action | What happens |
-| --- | --- |
-| On, no chat | A warning toast, and the switch goes back off |
-| On, `none-locked` | `askWhichChatCollection`: the one chosen is put in use and the status read again, going on as below. Cancel leaves auto-sync off |
-| On, `no-collection`, a branch or checkpoint with a fork source | A popup: **Fork from parent** runs `forkEventBaseFromSource`, reads the status again and goes on as partial or up to date. **Vectorize from scratch** opens Vectorize Content (`openContentVectorizer()`). Closing it leaves the switch off |
-| On, `no-collection`, otherwise | An info toast, and Vectorize Content opens (`openContentVectorizer()`). Auto-sync turns on when that run ends |
-| On, partial, up to date or `vectorization-ahead` | `useChatCollection(registryKey)`, `setCollectionAutoSync(registryKey, true)` and the marker's stamp. A chat far behind first asks whether to catch up now or keep up from here, and closing that popup leaves auto-sync off |
-| Off | `setCollectionAutoSync(registryKey, false)` and `clearAutoSyncMarker(registryKey)`, and nothing else. It does NOT remove the chat lock. The lock is a separate thing, what the search reads and what the user chose in the Database Browser, and unlocking is the Database Browser's job |
-
-- Every path that leaves auto-sync off also turns Summarizer Injection off, as its newest events would go stale.
-- `registryKey` here is `status.registryKey` from `getChatAutoSyncStatus`, the `backend:id` form, the same one this table, `refreshAutoSyncCheckbox`, `synchronizeChat` and `getChatAutoSyncStatus` all read.
-- After a change, it sends `vectfox:collections-updated` and runs `refreshAutoSyncCheckbox` again, so the status updates.
+- A collection saved with the old `autoSync` flag isn't read as paused: only `autoSyncPaused: true` is. An import is stored paused (`autoSyncPaused`), as it was read by another install.
+- The lock stays through a pause. The lock is what the search reads, and pausing the passes must not make the chat forget its memory. Ghosting also stops with a paused collection (`ghostedCollectionOf`), as no pass commits then.
+- After a change, `vectfox:collections-updated` is sent and `refreshAutoSyncCheckbox` runs again, so the status updates.
 
 </details>
 
@@ -426,9 +414,9 @@ Turning **Auto-sync this chat** on finds the collection first, asking which one 
 
 A branch or a checkpoint is a new chat file, holding a copy of the story up to the message it was made at. VectFox reads it as a new story: it gets a collection of its own, and it never writes into its parent's. It can't: after the split, the 2 chats' message numbers tell different stories, and events the branch wrote into the parent's collection would be wrong in the parent for good.
 
-So a new branch has no memory, and auto-sync doesn't run in it, until it's vectorized. VectFox says so in 3 places: the AutoSync card, a yellow toast when the branch opens while its parent uses auto-sync, and a question before the first read.
+So a new branch has no memory until its first memory pass, which asks what to do. VectFox says so in 3 places: the AutoSync card, a yellow toast when the branch opens while its parent has a collection, and the first pass's question.
 
-Turning auto-sync on in the branch offers a fork instead of a full read. The parent's events for the shared messages are copied into the branch's own collection, with their stored vectors, so no LLM call and no embedding. Then auto-sync reads only what comes after the split. Like photocopying a notebook up to the page where the 2 stories split, then writing on in your own.
+The branch's first pass offers a fork instead of a full read. The parent's events for the shared messages are copied into the branch's own collection, with their stored vectors, so no LLM call and no embedding. Then passes read only what comes after the split. Like photocopying a notebook up to the page where the 2 stories split, then writing on in your own.
 
 <details>
 <summary>Technical detail</summary>
@@ -437,13 +425,13 @@ From SillyTavern 1.19.0 on, each new branch and checkpoint gets its own `chat_me
 
 **Saying so**, while the branch has no collection of its own on the backend in use:
 
-- **The AutoSync card:** for `no-collection`, `refreshAutoSyncCheckbox` hands `autoSyncStatusMarkup` the parent's name (`branchOf`), and the status says the chat is a branch of it, a new story that isn't vectorized yet, so auto-sync doesn't run here. The switch shows off, as for any chat with no collection.
-- **The toast:** on `CHAT_CHANGED`, with VectFox on, `noticeBranchWithoutCollection` shows a yellow toast when an EventBase collection locked to the parent chat has auto-sync on. Each time the branch opens, until it has a collection.
+- **The AutoSync card:** for `no-collection`, `refreshAutoSyncCheckbox` hands `autoSyncStatusMarkup` the parent's name (`branchOf`), and the status says the chat is a branch of it, a new story that isn't vectorized yet, whose first pass offers the fork.
+- **The toast:** on `CHAT_CHANGED`, with VectFox on, `noticeBranchWithoutCollection` shows a yellow toast when an EventBase collection is locked to the parent chat. Each time the branch opens, until it has a collection.
 - **The first read:** `readFirstCollection` in [content-vectorizer.js](../../src/features/eventbase/content-vectorizer.js) asks first (`isNewStoryReadConfirmed`), naming the parent and the message the read starts from, with **Read as a new story** or Cancel. The question opens on Cancel (`isCostly`), as its yes pays for each window. Vectorize and Resume both go through it, and so do Sync chat, `/vf-sync` and `/vf-vectorize`, which open Vectorize Content for a chat with nothing stored.
 
 A collection the user locks into the branch by hand stays locked. Without reading events, the parent's own collection can't be told from one locked into both chats on purpose.
 
-**The fork, when:** the auto-sync switch is turned on, `getChatAutoSyncStatus` reports `no-collection`, and `branchParentChatId()` names a parent.
+**The fork, when:** the chat's first pass is due, the chat has no collection, and `branchParentChatId()` names a parent (`prepareChatForPass`, `offerEventBaseFork`). A branch's collection forked from its parent's keeps the parent's pass records valid up to the split (`isPassRecordValid`).
 
 **Finding the parent**, by message content, so it works after the parent's chat file is deleted, as deleting a chat doesn't delete its collection:
 
@@ -452,7 +440,7 @@ A collection the user locks into the branch by hand stays locked. Without readin
 
 **The split** is the length of that matching run. Every event whose `source_window_end` is before it is copied, events whose message was edited in the parent after it was read included, since the parent still uses them. When a parent message near the split was edited and never read again, the run stops early, and auto-sync reads a few extra windows, never the other way round.
 
-**After the copy**, the branch's collection is registered with `scope: 'chat'` and put in use in this chat (`useChatCollection`), the source is unlocked from this chat, the copied windows go into the branch collection's window record, its tip is set 1 past the last copied event's `source_window_end`, which can be below the split, and the parent collection's window size carries over. Turning auto-sync on then goes on as for any collection: the far-behind question, `setCollectionAutoSync`, `stampAutoSyncMarker`. A failure or a stop during the copy deletes the partial collection. The fork refuses when vectors are missing, or when the parent was embedded with another provider or model.
+**After the copy**, the branch's collection is registered with `scope: 'chat'` and put in use in this chat (`useChatCollection`), the source is unlocked from this chat, the copied windows go into the branch collection's window record, its tip is set 1 past the last copied event's `source_window_end`, which can be below the split, and the parent collection's window size carries over. The pass then goes on as for any collection: the far-behind question, `setCollectionAutoSync`, `stampAutoSyncMarker`. A failure or a stop during the copy deletes the partial collection. The fork refuses when vectors are missing, or when the parent was embedded with another provider or model.
 
 | Function | File | What it does |
 | --- | --- | --- |
@@ -468,25 +456,22 @@ A collection the user locks into the branch by hand stays locked. Without readin
 
 ## Manual and automatic paths
 
-The UI that mirrors a lock or the auto-sync switch is set 2 ways, and only the user's own actions may change a lock. A refresh only shows what's saved. Otherwise opening the AutoSync page could remove a lock, as a side effect of drawing it.
+The UI that mirrors a lock is set 2 ways, and only the user's own actions may change a lock. A refresh only shows what's saved. Otherwise opening the AutoSync page could remove a lock, as a side effect of drawing it.
 
-The auto-sync switch's handler listens on the `input` event, so setting `prop()` never reaches it.
-
-| Trigger | Fires the switch's handler | Changes a lock |
-| --- | --- | --- |
-| The user turns the auto-sync switch | Yes, the browser's `input` event | Yes, the handler puts the collection in use |
-| The user moves the lock switch in Collection Settings | No, it has its own, through Save | Yes, `writeLockHere` |
-| `refreshAutoSyncCheckbox` | No, it sets `prop()` directly | No, it only mirrors |
-| Collection Settings after Manage locks | No, the switch is set directly | No, it reads again the locks Manage locks set |
-
-So a refresh or an auto-sync path must never fire the handler. The 1 exception is on purpose, and it finishes what the user started: turning auto-sync on in a chat with no collection sends them to Vectorize Content, and when that run ends, the `vectfox:eventbase-synced` listener sets the switch and fires `input` (`.prop('checked', true).trigger('input')`), so the enable goes on as if they'd just turned it on.
+| Trigger | Changes a lock |
+| --- | --- |
+| The user picks a collection in Collection in use here | Yes, it puts the collection in use (`useChatCollection`) |
+| The first memory pass (`prepareChatForPass`) | Yes, for the chat's collection in use, the same call, and a chosen or forked one |
+| The user moves the lock switch in Collection Settings | Yes, `writeLockHere`, through Save |
+| `refreshAutoSyncCheckbox` | No, it only mirrors |
+| Resume | No, it clears `autoSyncPaused` only |
 
 ## Custom events
 
 | Event | Sent by | Heard by |
 | --- | --- | --- |
-| `vectfox:collections-updated` | `useChatCollection` when a lock changed, Collection in use here, `editCollectionSettings` on a save or a lock change, the auto-sync switch, `followChatRenameOfCollections` once it moved locks, `pauseCollectionAutoSync`, and the Database Browser's import, StoryArc links import and delete, Compact collection, delete and bulk delete | `refreshAutoSyncCheckbox`, `followCollectionInUse`, and the StoryArc page's links line while it shows |
-| `vectfox:eventbase-synced` | `runEventBaseIngestion` at the end of a run | A listener that first finishes an enable the user started before Vectorize Content ([Manual and automatic paths](#manual-and-automatic-paths)), and otherwise runs `refreshAutoSyncCheckbox` |
+| `vectfox:collections-updated` | `useChatCollection` when a lock changed, Collection in use here, `editCollectionSettings` on a save or a lock change, Resume, `followChatRenameOfCollections` once it moved locks, `pauseCollectionAutoSync`, and the Database Browser's import, StoryArc links import and delete, Compact collection, delete and bulk delete | `refreshAutoSyncCheckbox`, `followCollectionInUse`, and the StoryArc page's links line while it shows |
+| `vectfox:eventbase-synced` | `runEventBaseIngestion` at the end of a run | `refreshAutoSyncCheckbox` |
 
 SillyTavern's `CHAT_CHANGED` runs the same refresh.
 
@@ -499,19 +484,24 @@ These DOM events are VectFox's own signals between its pages. What other extensi
 | `src/features/eventbase/eventbase-store.js` | The pointer (`readEventBaseProgress`, `writeEventBaseProgress`), the window record (`markWindowExtracted`, `markWindowUnfinished`, `getUnfinishedWindowFingerprints`, `forgetUnfinishedWindowsNotInChat`, `isWindowAlreadyExtracted`, `isLastWindowExtracted`, `clearWindowCache`, `loadEventWindows`, `keepWindowsOfRemovedEvents`, and the private `_extractedWindowSets` and `_eventWindowsByRegistryKey`), the marker, the tip and the window size |
 | `src/features/eventbase/eventbase-window-record-core.js` | `windowFingerprint`, the windows events show, whether a listing holds their payload, and what a record keeps once trimmed |
 | `src/features/eventbase/eventbase-workflow.js` | `runEventBaseIngestion`, which calls `isLastWindowExtracted` first, `isWindowAlreadyExtracted` for each window, `markWindowExtracted` once a window is read, after its events are stored when it found any, and for each window below the tip in its fast-forward, and `markWindowUnfinished` for each that fails. `getCommitBoundary`, `getChatAutoSyncStatus` and `isChatFullyVectorized`, and it sends `vectfox:eventbase-synced` |
-| `src/features/eventbase/eventbase-chat-sync.js` | `runAutoSync`, `runAutoSyncBeforeReply` and `synchronizeChat` |
+| `src/features/eventbase/eventbase-chat-sync.js` | `runAutoSync`, `synchronizeChat` (the pass) and `getChatPassStatus` |
+| `src/features/eventbase/compaction-core.js`, `compaction.js`, `compaction-commit.js` | The pass's decisions (pure), the fullness meter, the running pass and the pass record, and the commit |
+| `src/features/eventbase/rolling-summary-core.js`, `rolling-summary.js` | The summary's prompt and calls |
+| `src/features/eventbase/eventbase-pass-setup.js` | `prepareChatForPass`, `forgetDeclinedChats` |
 | `src/features/eventbase/eventbase-reply.js` | `runEventBaseReplyStep` |
 | `src/features/eventbase/eventbase-fork.js`, `eventbase-fork-core.js` | The branch fork |
-| `src/features/settings-panel/settings-panel.js` | `refreshAutoSyncCheckbox`, the auto-sync switch's handler, and the event listeners |
+| `src/features/settings-panel/settings-panel.js` | `refreshAutoSyncCheckbox` (the AutoSync page's status), the threshold and watermark sliders, Resume, the Rolling summary card's bindings and the event listeners |
 | `src/features/settings-panel/autosync-page-markup.js` | The status's words (`autoSyncStatusMarkup`) |
 
 ## Things not to do
 
-- Don't fire the auto-sync switch's `input` handler from a refresh or an auto-sync path, beside the 1 case above. Set `prop('checked', x)` and save the settings right there.
-- Don't add backend calls to the checks behind a switch's state. `isCollectionActiveHere` reads memory only, and `getChatAutoSyncStatus` already makes 2, the events' listing and the tip's probe.
+- Don't change a lock or the pause from a refresh. A refresh only mirrors what's saved.
+- Don't write a pass record outside `writePassRecord`, or move the boundary before the commit's save: the commit is all or nothing.
+- Don't add backend calls to the checks behind the page's state. `isCollectionActiveHere` reads memory only, and `getChatAutoSyncStatus` already makes 2, the events' listing and the tip's probe.
+- Don't import `compaction.js` into `eventbase-workflow.js`: it drags the tokenizers into every test that loads the workflow. The pass status extras live in `getChatPassStatus` for that reason.
 - Don't call `clearWindowCache` on a window size change. Stamp the marker.
 - Don't write your own version of the window record's functions. They run inside the run's loop, and a copy breaks the record.
 
-Basically, EventBase reads each message once: the window record says what it read, the marker says where auto-sync starts, and the wait keeps a swipe from ever being read.
+Basically, EventBase reads each message once: the window record says what it read, the marker says where a pass starts, the wait keeps a swipe from ever being read, and the pass record says how far the prompt was cleared.
 
 [Collections, locks and routing](collection_helper.md) · [dev_helper](dev_helper.md) · [Back to the README](../../README.md)

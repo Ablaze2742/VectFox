@@ -20,6 +20,8 @@ const WIRED_IDS = [
     'VectFox_eventbase_retrieval_min_importance', 'VectFox_eventbase_score_threshold', 'VectFox_eventbase_injection_format', 'VectFox_eventbase_cosine_plugin_warning',
     'VectFox_eventbase_rerank_w_cosine', 'VectFox_eventbase_rerank_w_importance', 'VectFox_eventbase_rerank_w_persist',
     'VectFox_eventbase_rerank_w_recency', 'VectFox_eventbase_reset_weights', 'VectFox_eventbase_prompt_reset', 'VectFox_eventbase_custom_prompt',
+    'VectFox_rolling_summary_prompt', 'VectFox_rolling_summary_prompt_reset', 'VectFox_rolling_summary_words', 'VectFox_rolling_summary_response_length',
+    'VectFox_rolling_summary_messages_per_call', 'VectFox_rolling_summary_template', 'VectFox_rolling_summary_rebuild',
 ];
 
 const limitsOf = id => { const box = document.getElementById(id); return [box.min, box.max, box.step]; };
@@ -48,10 +50,11 @@ describe('ChatHistory page markup', () => {
         expect(document.getElementById('VectFox_eventbase_cosine_plugin_warning').style.display).toBe('none');
     });
 
-    it('pairs a slider with each importance, the event cap, the events per reply and the similarity threshold, on the same limits', () => {
+    it('pairs a slider with each importance, the event cap, the events per reply, the similarity threshold and the three rolling summary numbers, on the same limits', () => {
         const ranges = [...document.querySelectorAll('.vfx-range[data-vfx-slider-for]')];
         expect(ranges.map(range => range.dataset.vfxSliderFor)).toEqual(['VectFox_eventbase_min_importance_store', 'VectFox_eventbase_max_events_per_window',
-            'VectFox_eventbase_retrieval_top_k', 'VectFox_eventbase_retrieval_min_importance', 'VectFox_eventbase_score_threshold']);
+            'VectFox_eventbase_retrieval_top_k', 'VectFox_eventbase_retrieval_min_importance', 'VectFox_eventbase_score_threshold',
+            'VectFox_rolling_summary_words', 'VectFox_rolling_summary_response_length', 'VectFox_rolling_summary_messages_per_call']);
         expect(limitsOf('VectFox_eventbase_score_threshold')).toEqual(['0', '1', '0.05']);
         for (const range of ranges) {
             const box = document.getElementById(range.dataset.vfxSliderFor);

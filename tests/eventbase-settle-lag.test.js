@@ -52,25 +52,25 @@ const { getCommitBoundary, getAutoSyncWindowSize } = await import('../src/featur
 const msgs = (n) => Array.from({ length: n }, (_, i) => ({ mes: `m${i}`, name: i % 2 ? 'AI' : 'User' }));
 
 describe('getAutoSyncWindowSize', () => {
-    it('defaults to 1 turn = 2 messages', () => {
+    it('defaults to 2 messages, Vectorize Content\'s Window size', () => {
         expect(getAutoSyncWindowSize({})).toBe(2);
         expect(getAutoSyncWindowSize(undefined)).toBe(2);
     });
-    it('scales turns → messages and clamps to [1,20] turns', () => {
-        expect(getAutoSyncWindowSize({ eventbase_autosync_window_turns: 3 })).toBe(6);
-        expect(getAutoSyncWindowSize({ eventbase_autosync_window_turns: 0 })).toBe(2);   // clamp up to 1
-        expect(getAutoSyncWindowSize({ eventbase_autosync_window_turns: 99 })).toBe(40); // clamp down to 20
+    it('is the Window size of Vectorize Content, held to at least 2 messages', () => {
+        expect(getAutoSyncWindowSize({ eventbase_window_size: 6 })).toBe(6);
+        expect(getAutoSyncWindowSize({ eventbase_window_size: 1 })).toBe(2);
+        expect(getAutoSyncWindowSize({ eventbase_window_size: 0 })).toBe(2);
     });
 });
 
 describe('getCommitBoundary (settle/commit lag)', () => {
-    it('holds back exactly one turn (2 msgs) by default', () => {
+    it('holds back exactly one turn (2 msgs), whatever the window size', () => {
         expect(getCommitBoundary(msgs(10), {})).toBe(8);
         expect(getCommitBoundary(msgs(100), {})).toBe(98);
     });
 
-    it('holds back the configured auto-sync window size', () => {
-        expect(getCommitBoundary(msgs(20), { eventbase_autosync_window_turns: 3 })).toBe(14); // 20 - 6
+    it('holds back the same 2 messages at a bigger window size, as a pass reads whole windows up to its own end', () => {
+        expect(getCommitBoundary(msgs(20), { eventbase_window_size: 6 })).toBe(18);
     });
 
     it('treats absent/true setting as ON (existing users get the lag)', () => {

@@ -74,7 +74,7 @@ vi.mock('../../../../utils.js', () => ({}));
 
 const { runEventBaseIngestion, getAutoSyncWindowSize } = await import('../src/features/eventbase/eventbase-workflow.js');
 
-const SETTINGS = { eventbase_autosync_window_turns: 1, eventbase_min_importance_store: 1, eventbase_autosync_popup: true };
+const SETTINGS = { eventbase_window_size: 2, eventbase_min_importance_store: 1, eventbase_autosync_popup: true };
 const POPUP_TEXT = 'Auto-Sync: extracting events...';
 
 /** Alternating user/AI messages, `count` long. */

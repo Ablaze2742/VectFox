@@ -15,7 +15,7 @@ import { chatMessages } from '../../shared/chat-messages.js';
 import { isVectFoxEnabled } from '../../shared/feature-gate.js';
 import { publicEventOf } from '../../shared/public-event-fields.js';
 import { openDatabaseBrowser } from '../database-browser/index.js';
-import { READ_OUTCOME, getChatAutoSyncStatus, searchEventBaseAsReply, syncOpenChat, vectorizeOpenChatStretch } from '../eventbase/index.js';
+import { READ_OUTCOME, getChatPassStatus, searchEventBaseAsReply, syncOpenChat, vectorizeOpenChatStretch } from '../eventbase/index.js';
 import { setVectFoxEnabled } from '../settings-panel/index.js';
 import {
     chatStatusOf, chatStatusText, enabledText, enableRequestOf, isEnabledAfter, isReadingAgainOf, messageRangeOf,
@@ -35,7 +35,7 @@ const ENABLE_CHOICES = Object.freeze([
 async function readChatStatus() {
     const settings = extension_settings.vectfox;
     const isVectFoxOn = isVectFoxEnabled(settings);
-    const status = await getChatAutoSyncStatus(settings, { shouldProbeBackend: isVectFoxOn });
+    const status = await getChatPassStatus(settings, { shouldProbeBackend: isVectFoxOn });
     return chatStatusOf({ isVectFoxOn, status });
 }
 
@@ -64,8 +64,8 @@ export function registerSlashCommands() {
     registerVectFoxCommand({
         name: 'vf-status',
         helpString: 'Where the open chat stands in VectFox, as its AutoSync page shows it: whether VectFox is on, the '
-            + 'collection in use and its auto-sync, the chat\'s messages, how many EventBase has read and not read, and the '
-            + 'windows that failed. Shown as one line in a toast; return=object gives it to a script as JSON. Its counts '
+            + 'collection in use and whether its auto-sync is paused, the chat\'s messages, how many EventBase has read and not '
+            + 'read, the windows that failed, how full the last reply\'s prompt was and what the last pass committed. Shown as one line in a toast; return=object gives it to a script as JSON. Its counts '
             + 'are null with no collection in use or before EventBase is known to have read anything, so a script checks '
             + 'a count is not null before comparing it with a number.',
         returns: 'the status as JSON with return=object, or as one line with return=pipe',

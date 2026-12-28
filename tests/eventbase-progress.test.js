@@ -42,7 +42,6 @@ import { extension_settings } from '../../../../extensions.js';
 import { saveSettingsDebounced } from '../../../../../script.js';
 import { deleteVectorItems, getSavedHashes } from '../src/features/vector-backend/index.js';
 import {
-    clearAutoSyncMarker,
     clearCachesForDeletedOrImportedCollection,
     clearExtractionCaches,
     emptyEventBaseCollection,
@@ -97,7 +96,7 @@ describe("a collection's pointer, in its record", () => {
         const registryKey = freshCollectionKey();
 
         clearExtractionCaches(registryKey);
-        clearAutoSyncMarker(registryKey);
+        writeEventBaseProgress(registryKey, { autoSyncStartMarker: undefined });
 
         expect(extension_settings.vectfox.collections).toEqual({});
         expect(saveSettingsDebounced).not.toHaveBeenCalled();

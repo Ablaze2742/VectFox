@@ -2,16 +2,17 @@
  * EventBase's reply step, which the manifest's generation interceptor runs before each generation (src/index.js,
  * vectfox_rearrangeChat). It empties the last turn's blocks first, so a turn that injects nothing, a quiet prompt
  * among them, never sends the last turn's memory; then, on any generation but a quiet prompt, while VectFox is on and
- * the chat is long enough, it runs EventBase retrieval, unless Search memory on each reply is off, then the Summarizer
- * injection and ghosting. With ghosting on, auto-sync reads the turn the user's message settled beside the search, in
- * a timed run of its own under the Retrieval timeout, and the Summarizer waits for it (runAutoSyncBeforeReply). Each
- * search runs in a timed run of its own (runWithinTimeLimit, src/shared/timed-run.js), its requests the run's steps:
- * one that is slow or fails sends the reply without that memory, cancels its requests and says which step was running,
- * and one that settles after its run ended publishes nothing.
- * All three read the chat's collection in use, which the step asks the one route for once (collectionInUse); with none
+ * the chat is long enough, it waits for a memory pass still running in the chat (waitForRunningPass), runs EventBase
+ * retrieval, unless Search memory on each reply is off, then ghosting and the block at the top of the chat history, the
+ * newest pass record's summary and recap, which a pass built when it committed (compaction.js, compaction-commit.js).
+ * The retrieval runs in a timed run of its own (runWithinTimeLimit, src/shared/timed-run.js), its requests the run's
+ * steps: one that is slow or fails sends the reply without that memory, cancels its requests and says which step was
+ * running, and one that settles after its run ended publishes nothing.
+ * Everything reads the chat's collection in use, which the step asks the one route for once (collectionInUse); with none
  * in use they read none of the chat's events, and one red toast per reply says so, naming those switched on (D18 of
  * vectfox-multi-collection-per-chat.md). A search outside a reply runs the same retrieval, quietly, and injects
  * nothing, whatever Search memory on each reply says (searchEventBaseAsReply).
+ * A reply the step handled as one is marked for the meter that measures how full its prompt was (markReplyGeneration).
  */
 import { getCurrentChatId, substituteParams } from '../../sillytavern/chat.js';
 import { log } from '../../sillytavern/log.js';
@@ -25,14 +26,12 @@ import { isQuietPrompt } from '../../shared/last-generation-core.js';
 import { resolveEventBaseRetrievalTimeoutMs, resolveRetrievalTimeoutMs } from '../../shared/retrieval-budget.js';
 import { runWithinTimeLimit } from '../../shared/timed-run.js';
 import { cleanText } from '../text-cleaning/index.js';
+import { findPassRecord, markReplyGeneration, waitForRunningPass } from './compaction.js';
 import { collectionInUse, showNoCollectionInUse } from './eventbase-chat-collections.js';
-import { runAutoSyncBeforeReply } from './eventbase-chat-sync.js';
 import { feedFieldsOfStoredEvent } from './eventbase-feed.js';
 import { EVENTBASE_SEARCH_RUN_NAME, previewEventBaseRetrieval, runEventBaseRetrieval } from './eventbase-workflow.js';
 import { isStoryArcActive } from './story-arc-core.js';
-import {
-    applyGhosting, isGhostingOn, loadMessagesReadForGhosting, messagesReadForGhosting, runSummarizerInjection,
-} from './summarizer-injection.js';
+import { applyGhosting, loadMessagesReadForGhosting, messagesReadForGhosting, setTopBlock } from './summarizer-injection.js';
 
 /**
  * The text EventBase searches with: the last `settings.query` messages that are not system messages, newest first,
@@ -93,7 +92,7 @@ export async function searchEventBaseAsReply(settings, { text = '' } = {}) {
 function warnOfReplyWithoutCollection(inUse, settings, hasSearch) {
     const readers = [
         ...(hasSearch ? ['retrieval'] : []),
-        ...(settings.summarizer_injection_enabled ? ['Summarizer Injection'] : []),
+        'the summary and recap',
         ...(hasSearch && isStoryArcActive(settings) ? ['StoryArc'] : []),
     ];
     if (!readers.length) return;
@@ -112,17 +111,18 @@ export function clearInterceptorPrompts(settings) {
 }
 
 /**
- * The reply step: EventBase retrieval, the Summarizer injection and ghosting. It empties both blocks first on every
+ * The reply step: EventBase retrieval, ghosting and the summary and recap block. It empties both blocks first on every
  * generation, then runs on any but a quiet prompt (D4 of vectfox-public-api.md): a quiet generation that is not
  * quiet-to-loud brings its own prompt, so it gets no search and none of the last reply's memory. With Search memory on
  * each reply off (should_search_eventbase_on_reply, §3.6 of InternalProject/Vectfox/plans/slash-commands.md), it
- * searches nothing and sends no memory block, the Summarizer injection and ghosting going on by their own switches.
+ * searches nothing and sends no memory block, ghosting and the summary and recap going on as before.
  * @param {object[]} chat - The chat SillyTavern is about to send
  * @param {object} settings - VectFox settings
  * @param {string} type - SillyTavern's generation type
  * @returns {Promise<void>}
  */
 export async function runEventBaseReplyStep(chat, settings, type) {
+    let isReply = false;
     try {
         clearInterceptorPrompts(settings);
         if (isQuietPrompt(type, lastGenerationPastCommands())) {
@@ -141,6 +141,15 @@ export async function runEventBaseReplyStep(chat, settings, type) {
             log.verbose('VectFox: No chat selected');
             return;
         }
+        isReply = true;
+
+        // A memory pass still running in this chat holds the reply until it commits, with no time limit; Cancel stops the
+        // pass and the reply goes out with the last committed state. SillyTavern's Stop ends the wait and the reply, which
+        // then sends no prompt, so it is not marked for the meter: a mark left would be taken by the next generation's.
+        if (await waitForRunningPass() === 'stopped') {
+            isReply = false;
+            return;
+        }
 
         const minChatLength = settings.min_chat_length ?? 0;
         if (minChatLength > 0 && chat.length < minChatLength) {
@@ -156,12 +165,7 @@ export async function runEventBaseReplyStep(chat, settings, type) {
         // The chat's collection for the whole reply, from the one route every reader asks.
         const inUse = collectionInUse(settings);
         warnOfReplyWithoutCollection(inUse, settings, Boolean(queryText));
-        // Ghosting takes out only what EventBase has read, and the message just sent settles the turn before it, which
-        // auto-sync held back: auto-sync reads it now, beside the search, in a run of its own under the Retrieval
-        // timeout that says why when it stops first, and the Summarizer waits for it, so the turn's events are in this
-        // prompt's recap and ghosting can take the turn out.
         const retrievalTimeoutMs = resolveRetrievalTimeoutMs(settings);
-        const autoSyncBeforeReply = isGhostingOn(settings) ? runAutoSyncBeforeReply(settings, retrievalTimeoutMs) : null;
         if (queryText) {
             // The one path that can route through Agent Mode or StoryArc, whose model calls and searches run inside
             // this run with their own user-set timeouts; the time limit that adds them keeps the run from overruling
@@ -177,10 +181,8 @@ export async function runEventBaseReplyStep(chat, settings, type) {
             );
         }
 
-        if (autoSyncBeforeReply) await autoSyncBeforeReply;
-
-        // Which messages EventBase has read, taken before the recap is built: its window record says with the windows its
-        // events show, listed once a page load, in a run under the Retrieval timeout.
+        // Which messages EventBase has read: its window record says with the windows its events show, listed once a page
+        // load, in a run under the Retrieval timeout.
         await runWithinTimeLimit(run => loadMessagesReadForGhosting(settings, inUse, run), {
             name: 'Ghosting read',
             contextLabel: 'Ghosting',
@@ -189,22 +191,25 @@ export async function runEventBaseReplyStep(chat, settings, type) {
         });
         const isMessageRead = messagesReadForGhosting(settings, inUse);
 
-        // The most recent events every turn, apart from the search above. It empties its own block when it is off.
-        await runWithinTimeLimit(run => runSummarizerInjection(settings, inUse, run), {
-            name: 'Summarizer read',
-            contextLabel: 'Summarizer',
-            sourceName: 'recent event summaries',
-            timeLimitMs: retrievalTimeoutMs,
-        });
+        // The newest pass record that belongs to the collection in use, taken once for ghosting and the top block.
+        const collection = inUse.collection && !inUse.collection.isPaused ? inUse.collection : null;
+        const passRecord = collection ? findPassRecord(collection.registryKey) : null;
 
-        // Takes the oldest messages EventBase had read out of this prompt only, after the search text was read.
+        // Takes the messages the newest pass committed out of this prompt only, after the search text was read.
         try {
-            applyGhosting(chat, settings, inUse, isMessageRead);
+            applyGhosting(chat, settings, inUse, isMessageRead, passRecord);
         } catch (error) {
             log.error('VectFox Ghost: taking messages out of the prompt failed (non-fatal):', error);
         }
+
+        // The summary and recap, at the top of what is left of the chat history: set after ghosting, as its depth is the
+        // number of messages left.
+        setTopBlock(settings, passRecord?.record ?? null, chat.length);
     } catch (error) {
         toastr.error(`Generation interceptor aborted: ${error.message}`, 'VectFox');
         log.error('VectFox: the reply step failed', error);
+    } finally {
+        // The data this generation sends comes next: the meter measures how full its prompt is.
+        if (isReply) markReplyGeneration(getCurrentChatId());
     }
 }

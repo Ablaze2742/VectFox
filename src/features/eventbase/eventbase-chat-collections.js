@@ -9,8 +9,8 @@
  * another collection of the chat (startNewChatCollection, §2.5). Collections of other chats and chat files locked in to
  * be read beside the chat's own are found by sharedCollectionsLockedHere. openChatCollectionInUse gives the open chat
  * and the collection it uses, and followCollectionInUse tells EventBase's listener when that pair changes. A branch or a
- * checkpoint is a new story with no collection of its own (branchParentChatId), and opening one whose parent chat uses
- * auto-sync says so (noticeBranchWithoutCollection).
+ * checkpoint is a new story with no collection of its own (branchParentChatId), and opening one whose parent chat has a
+ * collection in use says so (noticeBranchWithoutCollection).
  */
 import { getContext, getCurrentChatId } from '../../sillytavern/chat.js';
 import { eventSource, event_types } from '../../sillytavern/events.js';
@@ -23,7 +23,7 @@ import { select, selectOption } from '../../shared/gui-dna/gui-dna-core.js';
 import { newTimeId, numberedName } from '../../shared/new-group-member.js';
 import { oneInUseLockChanges } from '../../shared/one-in-use-locks.js';
 import {
-    collectionNameOf, getCollectionListing, getCollectionRegistry, isCollectionActiveHere, isCollectionAutoSyncEnabled,
+    collectionNameOf, getCollectionListing, getCollectionRegistry, isCollectionActiveHere, isCollectionAutoSyncPaused,
     isCollectionEnabled, registerCollection, removeCollectionLock, setCollectionLock, setCollectionMeta,
 } from '../collections/index.js';
 import { announceCollectionInUseChanged } from './eventbase-announcements.js';
@@ -70,7 +70,7 @@ function isPaused(registryKey) {
 
 /**
  * Every EventBase collection of the chat in the registry (findEventBaseCollectionsForChat), on every backend, each with
- * its name, whether it is locked to the chat, paused, has auto-sync on, and is this persona's (getCollectionListing's isOwn).
+ * its name, whether it is locked to the chat, paused, has its memory passes paused, and is this persona's (getCollectionListing's isOwn).
  * @param {object} settings - VectFox settings
  * @param {string} chatUUID
  * @param {string|null} chatId
@@ -84,7 +84,7 @@ function describeChatCollections(settings, chatUUID, chatId) {
         name: collectionNameOf(registryKey),
         isLockedHere: isLockedHere(registryKey, chatId),
         isPaused: isPaused(registryKey),
-        isAutoSyncOn: isCollectionAutoSyncEnabled(registryKey),
+        isAutoSyncPaused: isCollectionAutoSyncPaused(registryKey),
         isOwn: ownKeys.has(registryKey),
     }));
 }
@@ -105,11 +105,11 @@ function lockChatIdOf(chatUUID, chatId) {
 /**
  * The open chat's own collections on the current backend, as Collection in use here and the question list them: each
  * `vf_eventbase_` collection whose chat UUID (parseCollectionId) is the chat's, never an archive, that this account made
- * or that is locked to the chat; each by its name, with whether it is locked to the chat, is paused and has auto-sync on.
+ * or that is locked to the chat; each by its name, with whether it is locked to the chat, is paused and has its memory passes paused.
  * @param {object} settings - VectFox settings
  * @param {{chatUUID?: string|null, chatId?: string|null}} [chat] - The open chat by default
  * @returns {Array<{registryKey: string, collectionId: string, backend: string, name: string, isLockedHere: boolean,
- *   isPaused: boolean, isAutoSyncOn: boolean}>}
+ *   isPaused: boolean, isAutoSyncPaused: boolean}>}
  */
 export function chatOwnCollections(settings, { chatUUID = getChatUUID(), chatId } = {}) {
     if (!chatUUID) return [];
@@ -277,32 +277,31 @@ export function branchParentChatId() {
 }
 
 /**
- * Whether a chat uses auto-sync: an EventBase collection locked to it has auto-sync on. By the chat's ID, so it answers
+ * Whether a chat has an EventBase collection locked to it, which memory passes read into. By the chat's ID, so it answers
  * for a chat that is not open, as a branch's parent.
  * @param {string} chatId
  * @returns {boolean}
  */
-function chatUsesAutoSync(chatId) {
+function chatHasCollectionInUse(chatId) {
     return getCollectionRegistry().some((registryKey) => {
         const { collectionId } = parseRegistryKey(registryKey);
-        return Boolean(collectionId?.startsWith(COLLECTION_PREFIXES.VECTFOX_EVENTBASE))
-            && isLockedHere(registryKey, chatId) && isCollectionAutoSyncEnabled(registryKey);
+        return Boolean(collectionId?.startsWith(COLLECTION_PREFIXES.VECTFOX_EVENTBASE)) && isLockedHere(registryKey, chatId);
     });
 }
 
 /**
- * On opening a branch or a checkpoint that has no collection of its own, while its parent chat uses auto-sync, say in a
- * yellow toast that auto-sync does not run here until this chat is vectorized, as VectFox reads a branch as a new story.
- * Each time such a branch is opened, until it has a collection.
+ * On opening a branch or a checkpoint that has no collection of its own, while its parent chat has one in use, say in a
+ * yellow toast that VectFox reads a branch as a new story: its first memory pass offers to fork the parent's events or to
+ * read the branch from scratch. Each time such a branch is opened, until it has a collection.
  * @param {object} settings - VectFox settings
  * @returns {boolean} Whether it said so
  */
 export function noticeBranchWithoutCollection(settings) {
     const parentChatId = branchParentChatId();
-    if (!parentChatId || collectionInUse(settings).collections.length || !chatUsesAutoSync(parentChatId)) return false;
-    log.lifecycle(`[EventBase] Branch of "${parentChatId}" opened with no collection of its own, while its parent uses auto-sync: said so`);
+    if (!parentChatId || collectionInUse(settings).collections.length || !chatHasCollectionInUse(parentChatId)) return false;
+    log.lifecycle(`[EventBase] Branch of "${parentChatId}" opened with no collection of its own, while its parent has one in use: said so`);
     // toastr is SillyTavern's page global, absent where no page is loaded.
-    globalThis.toastr?.warning(`This chat is a branch of "${parentChatId}". VectFox reads a branch as a new story, so auto-sync doesn't run here until this chat is vectorized. Turning auto-sync on here starts it.`, 'VectFox', { timeOut: 12000 });
+    globalThis.toastr?.warning(`This chat is a branch of "${parentChatId}". VectFox reads a branch as a new story, so it has no memory of its own yet: its first memory pass offers to fork the parent's events, or to read this chat from scratch.`, 'VectFox', { timeOut: 12000 });
     return true;
 }
 
@@ -409,7 +408,7 @@ export async function askWhichChatCollection(settings, { canMakeNew = false } = 
  * first ID with the time it was made in base 36 after it, never made twice (newTimeId); named as the chat's first
  * collection is, with the lowest number from 2 the names of its collections do not use (numberedName), as "Harbor Night
  * 2"; read at the window size given; scoped to chats and listed at once. Its run locks it to the chat as it starts,
- * unlocking the chat's others there (runEventBaseIngestion, through useChatCollection); auto-sync starts off for it.
+ * unlocking the chat's others there (runEventBaseIngestion, through useChatCollection); its memory passes start on.
  * @param {object} settings - VectFox settings
  * @param {{windowSize: number}} reading - The Vectorize dialog's window size, which the collection keeps
  * @returns {{registryKey: string, collectionId: string, name: string}}

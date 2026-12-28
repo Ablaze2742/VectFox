@@ -2,7 +2,7 @@
  * Every request a reply's read sends carries the signal of its step in the read's timed run (src/shared/timed-run.js),
  * so the browser cancels it when the run ends: each query embedding, each search on Qdrant and on Standard, the
  * re-rank and the similarity search beside it, the archive search, Agent Mode's planner call and planned searches,
- * StoryArc's router call and its recipe's listing and search, and the Summarizer's listing. A read added without the
+ * StoryArc's router call and its recipe's listing and search, and the recap's listing. A read added without the
  * helper, or a request that drops the signal it was handed, fails here.
  *
  * Only `fetch` is mocked: everything from the EventBase search down through the vector API, hybrid-search.js and both
@@ -34,7 +34,8 @@ vi.mock('../../../../textgen-settings.js', () => ({
     textgen_types: { OLLAMA: 'ollama', LLAMACPP: 'llamacpp', VLLM: 'vllm' },
     textgenerationwebui_settings: { server_urls: {} },
 }));
-vi.mock('../../../../openai.js', () => ({ oai_settings: {} }));
+vi.mock('../../../../openai.js', () => ({ oai_settings: {}, promptManager: null }));
+vi.mock('../../../../tokenizers.js', () => ({ countTokensOpenAIAsync: vi.fn(), getTokenCountAsync: vi.fn() }));
 vi.mock('../../../../utils.js', () => ({}));
 vi.mock('../../../../popup.js', () => ({}));
 vi.mock('../../../../world-info.js', () => ({ getWorldInfoSettings: vi.fn(() => ({})), getSortedEntries: vi.fn(async () => []) }));
@@ -265,8 +266,8 @@ describe('every request of a reply\'s read carries its step\'s signal', () => {
         expect(sent.filter(request => !request.hasSignal)).toEqual([]);
     });
 
-    it('in the Summarizer\'s listing', async () => {
-        const settings = searchSettings({ vector_backend: 'qdrant', summarizer_injection_enabled: true });
+    it('in the recap\'s listing', async () => {
+        const settings = searchSettings({ vector_backend: 'qdrant' });
         const inUse = { collection: { registryKey: QDRANT_KEY, collectionId: QDRANT_KEY.slice(7), isPaused: false }, reason: null };
 
         const sent = await requestsOfLaterTurn(settings, run => buildSummarizerInjection(settings, inUse, run));

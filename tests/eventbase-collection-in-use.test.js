@@ -33,7 +33,7 @@ const AUTOMATIC_NAME = '💬 Chat: Harbor Keeper';
 const CHOOSE_ONE = 'Choose one in Collection in use here, on the AutoSync page.';
 
 const host = vi.hoisted(() => ({
-    chatId: null, chatUUID: null, chatMetadata: {}, registry: [], locks: new Map(), scopes: new Map(), autoSync: new Set(),
+    chatId: null, chatUUID: null, chatMetadata: {}, registry: [], locks: new Map(), scopes: new Map(), autoSyncPaused: new Set(),
     owners: new Map(), names: new Map(), paused: new Set(), answer: true, chosenKey: null,
 }));
 
@@ -72,7 +72,7 @@ vi.mock('../src/features/collections/index.js', async () => {
             if (fields.scope) host.scopes.set(key, fields.scope);
             if (fields.displayName) host.names.set(key, fields.displayName);
         }),
-        isCollectionAutoSyncEnabled: key => host.autoSync.has(key),
+        isCollectionAutoSyncPaused: key => host.autoSyncPaused.has(key),
         collectionNameOf: key => host.names.get(key) ?? AUTOMATIC_NAME,
     };
 });
@@ -111,7 +111,7 @@ const listed = (registryKey, fields = {}) => ({
     name: host.names.get(registryKey) ?? AUTOMATIC_NAME,
     isLockedHere: false,
     isPaused: false,
-    isAutoSyncOn: false,
+    isAutoSyncPaused: false,
     ...fields,
 });
 
@@ -122,19 +122,19 @@ beforeEach(() => {
     host.registry = [FIRST, LATER, OTHER_PERSONA, OTHER_BACKEND, OTHER_CHAT, ARCHIVE];
     host.locks = new Map();
     host.scopes = new Map();
-    host.autoSync = new Set();
+    host.autoSyncPaused = new Set();
     host.paused = new Set();
     host.owners = new Map([[OTHER_PERSONA, false]]);
     host.names = new Map([[FIRST, AUTOMATIC_NAME], [LATER, 'Harbor Keeper 2']]);
 });
 
 describe("a chat's own collections", () => {
-    it('lists those of this persona on the current backend, by name, with which is locked here, paused and has auto-sync on', () => {
+    it('lists those of this persona on the current backend, by name, with which is locked here, paused and has its auto-sync paused', () => {
         host.locks.set(LATER, [CHAT_ID]);
-        host.autoSync.add(FIRST);
+        host.autoSyncPaused.add(FIRST);
         host.paused.add(FIRST);
         expect(chatCollections.chatOwnCollections(SETTINGS)).toEqual([
-            listed(FIRST, { isPaused: true, isAutoSyncOn: true }),
+            listed(FIRST, { isPaused: true, isAutoSyncPaused: true }),
             listed(LATER, { isLockedHere: true }),
         ]);
     });
@@ -305,13 +305,12 @@ describe('the collections locked in beside the chat\'s own', () => {
 describe('a branch or a checkpoint, a new story with no collection of its own', () => {
     const BRANCH_UUID = 'cccccccc-3333-4333-8333-cccccccccccc';
     const BRANCH_ID = `${CHAT_ID} - Branch #1`;
-    const BRANCH_TOAST = `This chat is a branch of "${CHAT_ID}". VectFox reads a branch as a new story, so auto-sync doesn't run here until this chat is vectorized. Turning auto-sync on here starts it.`;
+    const BRANCH_TOAST = `This chat is a branch of "${CHAT_ID}". VectFox reads a branch as a new story, so it has no memory of its own yet: its first memory pass offers to fork the parent's events, or to read this chat from scratch.`;
 
     beforeEach(() => {
         Object.assign(host, { chatId: BRANCH_ID, chatUUID: BRANCH_UUID, chatMetadata: { main_chat: CHAT_ID } });
-        // The parent's collection, in use in the parent chat with auto-sync on.
+        // The parent's collection, in use in the parent chat.
         host.locks.set(FIRST, [CHAT_ID]);
-        host.autoSync.add(FIRST);
     });
 
     it('names the chat it was made from, and none for a chat that is no branch', () => {
@@ -324,18 +323,17 @@ describe('a branch or a checkpoint, a new story with no collection of its own', 
         expect(chatCollections.collectionInUse(SETTINGS)).toMatchObject({ collection: null, reason: NOT_IN_USE_REASON.NO_COLLECTION, collections: [] });
     });
 
-    it('says in a yellow toast, as it opens, that auto-sync does not run here until it is vectorized, while its parent uses auto-sync', () => {
+    it('says in a yellow toast, as it opens, that it has no memory of its own yet, while its parent has a collection in use', () => {
         expect(chatCollections.noticeBranchWithoutCollection(SETTINGS)).toBe(true);
         expect(toastr.warning).toHaveBeenCalledWith(BRANCH_TOAST, 'VectFox', { timeOut: 12000 });
     });
 
-    it('says nothing while its parent uses no auto-sync, another chat using it instead, once it has a collection of its own, or for a chat that is no branch', () => {
-        host.autoSync.clear();
+    it('says nothing while its parent has no collection in use, another chat using it instead, once it has a collection of its own, or for a chat that is no branch', () => {
+        host.locks.clear();
         host.locks.set(OTHER_CHAT, ['Another chat']);
-        host.autoSync.add(OTHER_CHAT);
         expect(chatCollections.noticeBranchWithoutCollection(SETTINGS)).toBe(false);
 
-        host.autoSync.add(FIRST);
+        host.locks.set(FIRST, [CHAT_ID]);
         host.registry.push(`qdrant:vf_eventbase_qdrant_wren_harbor_keeper_${BRANCH_UUID}`);
         expect(chatCollections.noticeBranchWithoutCollection(SETTINGS)).toBe(false);
 

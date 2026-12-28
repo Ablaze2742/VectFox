@@ -35,16 +35,19 @@ describe('/vf-enable\'s argument', () => {
 });
 
 const BEHIND = Object.freeze({
-    state: 'partial', collectionId: 'vf_eventbase_c1', collectionName: 'Harbor chat', isAutoSyncOn: true,
+    state: 'partial', collectionId: 'vf_eventbase_c1', collectionName: 'Harbor chat', isAutoSyncPaused: false,
     chatMessageCount: 40, readMessageCount: 30, unfinishedWindowCount: 2,
 });
 
 describe('chatStatusOf', () => {
     it('gives a collection in use with its counts', () => {
         expect(chatStatusOf({ isVectFoxOn: true, status: BEHIND })).toEqual({
-            isVectFoxOn: true, state: 'behind', collectionName: 'Harbor chat', isAutoSyncOn: true,
+            isVectFoxOn: true, state: 'behind', collectionName: 'Harbor chat', isAutoSyncPaused: false,
             messageCount: 40, readMessageCount: 30, unreadMessageCount: 10, failedWindowCount: 2,
+            lastFullness: null, lastPassMessageCount: null,
         });
+        expect(chatStatusOf({ isVectFoxOn: true, status: { ...BEHIND, lastFullness: 0.62, lastPassMessageCount: 24 } }))
+            .toMatchObject({ lastFullness: 0.62, lastPassMessageCount: 24 });
     });
 
     it('names every state in the AutoSync page\'s words', () => {
@@ -66,8 +69,9 @@ describe('chatStatusOf', () => {
     it('gives no counts without a collection in use', () => {
         const noneInUse = { state: 'none-locked', collections: [{ registryKey: 'qdrant:vf_eventbase_c1', name: 'Harbor chat' }], noneInUseText: 'None in use here.' };
         expect(chatStatusOf({ isVectFoxOn: false, status: noneInUse })).toEqual({
-            isVectFoxOn: false, state: 'none-in-use', collectionName: null, isAutoSyncOn: null,
+            isVectFoxOn: false, state: 'none-in-use', collectionName: null, isAutoSyncPaused: null,
             messageCount: null, readMessageCount: null, unreadMessageCount: null, failedWindowCount: null,
+            lastFullness: null, lastPassMessageCount: null,
         });
     });
 
@@ -77,24 +81,32 @@ describe('chatStatusOf', () => {
         expect([unknown.readMessageCount, unknown.unreadMessageCount]).toEqual([null, null]);
     });
 
-    it('reads auto-sync as off unless the status says it is on', () => {
-        expect(chatStatusOf({ isVectFoxOn: true, status: { ...BEHIND, isAutoSyncOn: undefined } }).isAutoSyncOn).toBe(false);
+    it('reads auto-sync as not paused unless the status says it is', () => {
+        expect(chatStatusOf({ isVectFoxOn: true, status: { ...BEHIND, isAutoSyncPaused: undefined } }).isAutoSyncPaused).toBe(false);
+        expect(chatStatusOf({ isVectFoxOn: true, status: { ...BEHIND, isAutoSyncPaused: true } }).isAutoSyncPaused).toBe(true);
     });
 });
 
 describe('chatStatusText', () => {
     it('says the status in one line, the state last as the AutoSync page says it', () => {
         expect(chatStatusText(chatStatusOf({ isVectFoxOn: true, status: BEHIND }))).toBe(
-            'VectFox is on. Collection in use: Harbor chat, auto-sync on. Chat: 40 messages, read: 30, not read: 10, failed windows: 2. Behind.',
+            'VectFox is on. Collection in use: Harbor chat. Chat: 40 messages, read: 30, not read: 10, failed windows: 2. Messages wait for the next pass.',
         );
     });
 
     it('says the latest turn waits to settle when the chat is up to date but for it, as the AutoSync page does', () => {
         const settling = { ...BEHIND, state: 'fully-vectorized', chatMessageCount: 40, readMessageCount: 38, unfinishedWindowCount: 0 };
         expect(chatStatusText(chatStatusOf({ isVectFoxOn: true, status: settling }))).toBe(
-            'VectFox is on. Collection in use: Harbor chat, auto-sync on. Chat: 40 messages, read: 38, not read: 2, failed windows: 0. Up to date. The latest turn waits to settle.',
+            'VectFox is on. Collection in use: Harbor chat. Chat: 40 messages, read: 38, not read: 2, failed windows: 0. Up to date. The latest turn waits to settle.',
         );
         expect(chatStatusText(chatStatusOf({ isVectFoxOn: true, status: { ...settling, readMessageCount: 40 } }))).toMatch(/Up to date\.$/);
+    });
+
+    it('says a paused auto-sync, how full the last prompt was and what the last pass committed', () => {
+        const status = { ...BEHIND, isAutoSyncPaused: true, lastFullness: 0.623, lastPassMessageCount: 24 };
+        expect(chatStatusText(chatStatusOf({ isVectFoxOn: true, status }))).toBe(
+            'VectFox is on. Collection in use: Harbor chat, auto-sync paused. Chat: 40 messages, read: 30, not read: 10, failed windows: 2. Last prompt: 62% of the room. Last pass: 24 messages. Messages wait for the next pass.',
+        );
     });
 
     it('says only whether VectFox is on and the state without a collection in use', () => {
@@ -103,7 +115,7 @@ describe('chatStatusText', () => {
 
     it('says the read count is not known yet when neither a tip nor a marker is', () => {
         expect(chatStatusText(chatStatusOf({ isVectFoxOn: true, status: { ...BEHIND, state: 'fully-vectorized', readMessageCount: null } }))).toBe(
-            'VectFox is on. Collection in use: Harbor chat, auto-sync on. Chat: 40 messages, read: not known yet, failed windows: 2. Up to date.',
+            'VectFox is on. Collection in use: Harbor chat. Chat: 40 messages, read: not known yet, failed windows: 2. Up to date.',
         );
     });
 });

@@ -25,7 +25,7 @@ import { extractEvents, extractionCallQueue, extractionConnectionLabel } from '.
 import { vectorDatabaseOf } from './eventbase-search.js';
 import { readStoryLanguage } from './story-language.js';
 import { hashSourceMessage, sourceMessageHashes } from './eventbase-message-hash.js';
-import { chatWindowsOf, windowsInStretch } from './eventbase-window-grid-core.js';
+import { chatWindowsOf, windowEndHolding, windowsInStretch } from './eventbase-window-grid-core.js';
 import { insertEvents, isWindowAlreadyExtracted, markWindowExtracted, markWindowUnfinished, getUnfinishedWindowFingerprints, forgetUnfinishedWindowsNotInChat, windowFingerprintsOf, clearExtractionCaches, isLastWindowExtracted, getVectorizationTip, setVectorizationTip, ensureVectorizationTip, shouldUseTipFallback, createWindowReplacement, readEventBaseProgress, getAutoSyncMarker, capAutoSyncMarker, autoSyncFirstWindowStart, loadEventWindows, hasReadWindows } from './eventbase-store.js';
 import { retrieveEventsForTurn } from './agentic-retrieval.js';
 import { collectionInUse, noCollectionInUseText, resolveEventBaseRunTarget, sharedCollectionsLockedHere, useChatCollection } from './eventbase-chat-collections.js';
@@ -53,35 +53,32 @@ const MAX_WINDOWS_TO_RESEND_WITHOUT_PROGRESS = 8;
 const STICKY_TOAST_OPTIONS = { timeOut: 0, extendedTimeOut: 0 };
 
 /**
- * Resolve the auto-sync extraction window size in MESSAGES from the per-user
- * turns setting (1 turn = 2 messages: 1 user + 1 AI reply). Clamped to 1-20 turns.
- * Auto-sync uses this instead of settings.eventbase_window_size so its cadence is
- * independent of the one-off Vectorize Content window. Single source of truth for
- * the conversion — used by the auto-sync caller AND the auto-sync status check.
+ * The window size of a memory pass, in messages: Vectorize Content's Window size (eventbase_window_size), read with no
+ * overlap. The single source of truth for the pass runner AND the auto-sync status check.
  * @param {object} settings - VectFox settings
  * @returns {number} window size in messages
  */
 export function getAutoSyncWindowSize(settings) {
-    const turns = Math.max(1, Math.min(20, settings?.eventbase_autosync_window_turns ?? 1));
-    return turns * 2;
+    return Math.max(2, settings?.eventbase_window_size || 2);
 }
 
 /**
- * Settle/commit lag boundary: the number of messages eligible for auto-sync
- * extraction. The last `lag` messages — the active, still-swipeable turn — are
- * held back until a newer message supersedes them, so re-rolls/swipes on the
- * latest turn never produce throwaway embeddings (only the final, superseded
- * turn is extracted).
+ * How many of the chat's newest messages a pass never reads: the latest exchange, a user message and its reply. It
+ * is the active, still-swipeable turn, held back until a newer message supersedes it, so re-rolls and swipes never
+ * produce throwaway embeddings, and so a pass record is never on a message a swipe can change.
+ */
+export const SETTLE_LAG_MESSAGE_COUNT = 2;
+
+/**
+ * Settle/commit lag boundary: the number of messages eligible for a pass to read. The last SETTLE_LAG_MESSAGE_COUNT
+ * messages are held back until a newer message supersedes them.
  *
  * Returns a *count* (an exclusive upper index) so callers can
  * `messages.slice(0, getCommitBoundary(messages, settings))`.
  *
- * Lag is one whole auto-sync window (one turn) so windows tile evenly and the
- * held-back region is exactly the active turn — never a stray incomplete tail.
- * Returns `messages.length` (no lag) when the feature is off. This is the SINGLE
- * source of truth shared by the window-builder, the quick-exit, and the auto-sync
- * status so "fully synced" means "all committed windows done", not "the active
- * turn done". See InternalProject/Vectfox/plans/executed/autosync-settle-lag.md.
+ * Returns `messages.length` (no lag) when the feature is off. This is the SINGLE source of truth shared by the
+ * window-builder, the quick-exit, and the auto-sync status so "fully synced" means "all committed windows done", not
+ * "the active turn done". See InternalProject/Vectfox/plans/executed/autosync-settle-lag.md.
  *
  * @param {object[]} messages - filtered chat messages
  * @param {object}   settings - VectFox settings
@@ -90,8 +87,7 @@ export function getAutoSyncWindowSize(settings) {
 export function getCommitBoundary(messages, settings) {
     const total = Array.isArray(messages) ? messages.length : 0;
     if (settings?.eventbase_autosync_settle_lag === false) return total; // feature off → no lag
-    const lag = getAutoSyncWindowSize(settings);
-    return Math.max(0, total - lag);
+    return Math.max(0, total - SETTLE_LAG_MESSAGE_COUNT);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,8 +196,9 @@ function messagesNamed(start, end) {
  * every run, and a window read again replaces its events.
  *
  * The size is windowSizeOverride: Vectorize Content passes the collection's (getCollectionWindowSize in
- * eventbase-store.js), and auto-sync its own, with its overlap (windowOverlapOverride, from
- * settings.eventbase_autosync_window_turns); with none, settings.eventbase_window_size. The overlap is
+ * eventbase-store.js), and a memory pass Vectorize Content's Window size with no overlap (getAutoSyncWindowSize,
+ * windowOverlapOverride); with none, settings.eventbase_window_size. A pass ends at endAtMessage, the message just
+ * before the unread messages it leaves in the prompt. The overlap is
  * otherwise settings.eventbase_window_overlap. A window is not read again once every message in it has
  * been read, in a window of any size (isWindowAlreadyExtracted), unless the run reads a stretch again
  * (isReadingAgain): then every window from the one holding startFromMessage to the one holding
@@ -358,7 +355,11 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
     // others, and ends when that one is read. A window behind it still unread (one that failed, or holds a message
     // edited since) waits for the run the next committed turn starts, or for a manual run when it lies before
     // auto-sync's start marker.
-    if (isAutoSync && isLastWindowExtracted(committedMessages, windowSize, step, registryKey, sourceMessageHashes, firstWindowStart)) {
+    // A pass reads to a message (endAtMessage) and not to the commit boundary, so it checks the last window up to there.
+    const messagesToReadTo = isAutoSync && endAtMessage != null
+        ? committedMessages.slice(0, Math.min(committedMessages.length, windowEndHolding(endAtMessage - 1, firstWindowStart, step, windowSize)))
+        : committedMessages;
+    if (isAutoSync && isLastWindowExtracted(messagesToReadTo, windowSize, step, registryKey, sourceMessageHashes, firstWindowStart)) {
         log.verbose(`[EventBase] Quick-exit: last committed window already extracted, nothing new`);
         return { eventsExtracted: 0, windowsProcessed: 0, windowsSkipped: 0 };
     }
@@ -644,7 +645,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
                 } catch (err) {
                     // A window the run's end or the user's Stop cut off: expected, silent. The run's signal cancels
                     // the call itself; the user's Stop reaches no call, which runs on, its answer dropped here. A step
-                    // whose own failure ended the run is told with the run's end (runAutoSyncBeforeReply).
+                    // whose own failure ended the run is told with the run's end.
                     if (abortSignal?.aborted) {
                         log.verbose(`[EventBase] Window ${wIdx}: ${run ? 'cut off as auto-sync before the reply ended' : 'request aborted by user'}`);
                         return { skipped: true };
@@ -1591,10 +1592,11 @@ export function isChatFullyVectorized(messages, settings, registryKey, windowSiz
  *     markerValue?, vectorizationTip? }                                — collection exists, last window already extracted
  *                                                                       and none on the unfinished record
  *
- * Each of the last three also carries the collection's name (collectionName) and whether auto-sync is on for it
- * (isAutoSyncOn), as the AutoSync page shows them, and how many of the chat's messages EventBase has read
- * (readMessageCount), as that page counts them: the tip, else the auto-sync marker while no tip is known, null with
- * neither. /vf-status reads the same.
+ * Each of the last three also carries the collection's name (collectionName) and whether its auto-sync is paused
+ * (isAutoSyncPaused, after the provider rejected the model), as the AutoSync page shows them, and how many of the
+ * chat's messages EventBase has read (readMessageCount), as that page counts them: the tip, else the auto-sync marker
+ * while no tip is known, null with neither. /vf-status reads the same, through getChatPassStatus, which adds how full
+ * the last reply's prompt was and what the last pass committed.
  *
  * @param {object} settings - extension_settings.vectfox
  * @param {object} [options]
@@ -1661,7 +1663,7 @@ export async function getChatAutoSyncStatus(settings, { shouldProbeBackend = tru
         collectionId: match.collectionId,
         registryKey: match.registryKey,
         collectionName: match.name,
-        isAutoSyncOn: match.isAutoSyncOn,
+        isAutoSyncPaused: match.isAutoSyncPaused,
         chatMessageCount,
         commitBoundary,
         unfinishedWindowCount: getUnfinishedWindowFingerprints(match.registryKey, getAutoSyncWindowSize(settings)).size,

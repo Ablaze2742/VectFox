@@ -95,7 +95,7 @@ function checksCard() {
                 ${actionCard({ icon: 'fa-stethoscope', title: 'Diagnostics', description: 'Checks every part of the setup and lists what passes, warns or fails.', button: { id: ID.openChecks, text: 'Open Checks', icon: 'fa-stethoscope' } })}
                 ${actionCard({ icon: 'fa-heart-pulse', title: 'Backend health', description: 'Live counts of the vector backend\'s queries, inserts and errors, and its latency.', button: { id: ID.openBackendHealth, text: 'Open Backend health', icon: 'fa-gauge' } })}
                 ${actionCard({ icon: 'fa-magnifying-glass', title: 'Query Tester', description: 'Type a message and see what EventBase would inject for it. Nothing is sent.', button: { id: ID.openQueryTester, text: 'Test a query', icon: 'fa-vial' } })}
-                ${actionCard({ icon: 'fa-eye', title: 'Summarizer preview', description: 'The summarizer block this turn would inject, shown and not injected.', button: { id: ID.previewSummarizer, text: 'Preview block', icon: 'fa-eye' } })}
+                ${actionCard({ icon: 'fa-eye', title: 'Summary and recap preview', description: 'The summary and recap block this turn would inject, shown and not injected.', button: { id: ID.previewSummarizer, text: 'Preview block', icon: 'fa-eye' } })}
             </div>
         </div>
     </section>`;

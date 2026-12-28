@@ -2,12 +2,12 @@
  * @vitest-environment jsdom
  *
  * The settings panel's AutoSync page on GUI-DNA (src/features/settings-panel/autosync-page-markup.js): every control
- * keeps the id settings-panel.js wires it by, the window hold and the ghosting note start hidden, the cards the wiring
- * hides on Standard without the plugin carry their ids, the window, the event count, the messages kept and the batch size have a
- * slider on their box's limits, the size cap carries its own, the size cap and the batch size show only in the Advanced view,
- * the page is drawn from GUI-DNA alone, the auto-sync status says what auto-sync
- * is doing in each state with the tone that state takes, and Collection in use here lists the open chat's own collections,
- * then New collection (§1.2 of vectfox-multi-collection-per-chat.md).
+ * keeps the id settings-panel.js wires it by, the paused row starts hidden, the cards the wiring hides on Standard
+ * without the plugin carry their ids, the start and the watermark, and the event count, have a slider on their box's
+ * limits, the size cap carries its own and shows only in the Advanced view, the page holds no switch for auto-sync,
+ * the recap or Ghosting, which are always on, the page is drawn from GUI-DNA alone, the status says what the memory
+ * passes are doing in each state with the tone that state takes, and Collection in use here lists the open chat's own
+ * collections, then New collection (§1.2 of vectfox-multi-collection-per-chat.md).
  */
 /* global document -- this file runs under the jsdom environment */
 
@@ -18,11 +18,17 @@ const { IN_USE_NEW } = await import('../src/features/settings-panel/in-use-switc
 
 // The ids settings-panel.js wires on the AutoSync page.
 const WIRED_IDS = [
-    'VectFox_autosync_collection', 'VectFox_autosync_enabled', 'VectFox_autosync_status', 'VectFox_eventbase_autosync_window_turns', 'VectFox_autosync_window_lock_hint',
-    'VectFox_autosync_popup', 'VectFox_autosync_show_progress_modal', 'VectFox_summarizer_injection_group', 'VectFox_summarizer_injection_enabled',
+    'VectFox_autosync_collection', 'VectFox_autosync_status', 'VectFox_autosync_paused', 'VectFox_autosync_resume',
+    'VectFox_compaction_threshold_percent', 'VectFox_compaction_watermark_percent',
+    'VectFox_autosync_popup', 'VectFox_autosync_show_progress_modal', 'VectFox_summarizer_injection_group',
     'VectFox_summarizer_injection_count', 'VectFox_summarizer_injection_max_chars', 'VectFox_summarizer_injection_full_detail',
-    'VectFox_eventbase_ghost_group', 'VectFox_eventbase_ghost_needs_summarizer', 'VectFox_eventbase_ghost_enabled', 'VectFox_eventbase_ghost_keep_recent',
-    'VectFox_eventbase_ghost_batch_size', 'VectFox_eventbase_ghost_readout',
+    'VectFox_eventbase_ghost_group', 'VectFox_eventbase_ghost_readout',
+];
+
+// What the page no longer holds: the switches for what is always on, the window and Ghosting's own settings.
+const RETIRED_IDS = [
+    'VectFox_autosync_enabled', 'VectFox_eventbase_autosync_window_turns', 'VectFox_autosync_window_lock_hint', 'VectFox_summarizer_injection_enabled',
+    'VectFox_eventbase_ghost_enabled', 'VectFox_eventbase_ghost_keep_recent', 'VectFox_eventbase_ghost_batch_size', 'VectFox_eventbase_ghost_needs_summarizer',
 ];
 
 const limitsOf = id => { const box = document.getElementById(id); return [box.min, box.max, box.step]; };
@@ -38,40 +44,39 @@ describe('AutoSync page markup', () => {
         expect(new Set(ids).size).toBe(ids.length);
     });
 
-    it('shows the recap\'s size cap and ghosting\'s batch size only in the Advanced view', () => {
-        const advanced = [...document.querySelectorAll('.is-advanced')].map(box => box.querySelector('input[id]').id);
-        expect(advanced).toEqual(['VectFox_summarizer_injection_max_chars', 'VectFox_eventbase_ghost_batch_size']);
+    it('holds no switch for auto-sync, the recap or Ghosting, and none of what their switches held', () => {
+        for (const id of RETIRED_IDS) expect(document.getElementById(id), id).toBeNull();
     });
 
-    it('starts the window hold and the ghosting note hidden, and the status empty for the wiring to fill', () => {
-        expect(document.getElementById('VectFox_autosync_window_lock_hint').style.display).toBe('none');
-        expect(document.getElementById('VectFox_eventbase_ghost_needs_summarizer').style.display).toBe('none');
+    it("shows the recap's size cap only in the Advanced view", () => {
+        const advanced = [...document.querySelectorAll('.is-advanced')].map(box => box.querySelector('input[id]').id);
+        expect(advanced).toEqual(['VectFox_summarizer_injection_max_chars']);
+    });
+
+    it('starts the paused row hidden and the status empty for the wiring to fill', () => {
+        expect(document.getElementById('VectFox_autosync_paused').style.display).toBe('none');
+        expect(document.getElementById('VectFox_autosync_resume').closest('#VectFox_autosync_paused')).not.toBeNull();
         expect(document.getElementById('VectFox_autosync_status').innerHTML).toBe('');
         expect(document.querySelector('#VectFox_eventbase_ghost_readout .vfx-notice-text')).not.toBeNull();
     });
 
-    it('puts Summarizer Injection and Ghosting on cards of their own, for the wiring to hide together', () => {
+    it('puts the recap and Ghosting on cards of their own, for the wiring to hide together', () => {
         for (const id of ['VectFox_summarizer_injection_group', 'VectFox_eventbase_ghost_group']) {
             expect(document.getElementById(id).classList.contains('vfx-card'), id).toBe(true);
         }
-        expect(document.getElementById('VectFox_summarizer_injection_enabled').closest('#VectFox_summarizer_injection_group')).not.toBeNull();
-        for (const id of ['VectFox_eventbase_ghost_keep_recent', 'VectFox_eventbase_ghost_batch_size']) {
-            expect(document.getElementById(id).closest('#VectFox_eventbase_ghost_group'), id).not.toBeNull();
-        }
+        expect(document.getElementById('VectFox_summarizer_injection_count').closest('#VectFox_summarizer_injection_group')).not.toBeNull();
+        expect(document.getElementById('VectFox_eventbase_ghost_readout').closest('#VectFox_eventbase_ghost_group')).not.toBeNull();
     });
 
-    it('pairs a slider with the window, the event count, the messages kept and the batch size, on their boxes\' limits', () => {
+    it("pairs a slider with the start, the watermark and the event count, on their boxes' limits", () => {
         const ranges = [...document.querySelectorAll('.vfx-range[data-vfx-slider-for]')];
-        expect(ranges.map(range => range.dataset.vfxSliderFor)).toEqual(['VectFox_eventbase_autosync_window_turns', 'VectFox_summarizer_injection_count',
-            'VectFox_eventbase_ghost_keep_recent', 'VectFox_eventbase_ghost_batch_size']);
+        expect(ranges.map(range => range.dataset.vfxSliderFor)).toEqual(['VectFox_compaction_threshold_percent', 'VectFox_compaction_watermark_percent', 'VectFox_summarizer_injection_count']);
         for (const range of ranges) expect([range.min, range.max, range.step], range.dataset.vfxSliderFor).toEqual(limitsOf(range.dataset.vfxSliderFor));
-        expect(limitsOf('VectFox_eventbase_autosync_window_turns')).toEqual(['1', '20', '1']);
+        expect(limitsOf('VectFox_compaction_threshold_percent')).toEqual(['20', '100', '5']);
+        expect(limitsOf('VectFox_compaction_watermark_percent')).toEqual(['5', '90', '5']);
         expect(limitsOf('VectFox_summarizer_injection_count')).toEqual(['1', '50', '1']);
-        expect(limitsOf('VectFox_eventbase_ghost_keep_recent')).toEqual(['1', '50', '1']);
-        expect(limitsOf('VectFox_eventbase_ghost_batch_size')).toEqual(['1', '100', '1']);
         expect(limitsOf('VectFox_summarizer_injection_max_chars')).toEqual(['0', '100000', '500']);
-        for (const id of ['VectFox_autosync_enabled', 'VectFox_autosync_popup', 'VectFox_autosync_show_progress_modal', 'VectFox_summarizer_injection_enabled',
-            'VectFox_summarizer_injection_full_detail', 'VectFox_eventbase_ghost_enabled']) {
+        for (const id of ['VectFox_autosync_popup', 'VectFox_autosync_show_progress_modal', 'VectFox_summarizer_injection_full_detail']) {
             expect(document.getElementById(id).getAttribute('role'), id).toBe('switch');
         }
     });
@@ -135,17 +140,17 @@ describe('autoSyncStatusMarkup', () => {
             text: line.textContent.trim(),
         }));
     };
-    const live = { isVectFoxOn: true, isOnForChat: true, chatMessageCount: 40, vectorizedCount: 38 };
+    const live = { isVectFoxOn: true, chatMessageCount: 40, vectorizedCount: 38 };
 
     it('warns with no chat or no events yet, and shows no counts', () => {
         expect(linesOf({ state: 'no-chat', isVectFoxOn: true })).toEqual([{ tone: 'warning', text: 'No chat open.' }]);
-        expect(linesOf({ state: 'no-collection', isVectFoxOn: true })).toEqual([{ tone: 'warning', text: 'Not vectorized yet. Turning auto-sync on starts it.' }]);
+        expect(linesOf({ state: 'no-collection', isVectFoxOn: true })).toEqual([{ tone: 'warning', text: "Not vectorized yet. The first pass starts it, once a reply's prompt gets full." }]);
     });
 
-    it("warns that a branch with no events yet is a new story, which auto-sync doesn't run on until it is vectorized, naming the chat it was made from", () => {
+    it('warns that a branch with no events yet is a new story, whose first pass offers a fork, naming the chat it was made from', () => {
         expect(linesOf({ state: 'no-collection', isVectFoxOn: true, branchOf: 'Harbor Keeper <2026-11-20>' })).toEqual([{
             tone: 'warning',
-            text: "This chat is a branch of \"Harbor Keeper <2026-11-20>\", a new story to VectFox. It isn't vectorized yet, so auto-sync doesn't run here. Turning auto-sync on starts it.",
+            text: "This chat is a branch of \"Harbor Keeper <2026-11-20>\", a new story to VectFox. It has no memory yet; the first pass offers to fork the parent's.",
         }]);
         expect(document.querySelector('.vfx-result-line').innerHTML).toContain('Harbor Keeper &lt;2026-11-20&gt;');
     });
@@ -157,32 +162,42 @@ describe('autoSyncStatusMarkup', () => {
         ]);
     });
 
-    it('says plainly when auto-sync is paused or off, with the counts', () => {
+    it('says plainly when the passes are paused, with the counts', () => {
         expect(linesOf({ ...live, state: 'fully-vectorized', isVectFoxOn: false })).toEqual([
             { tone: 'plain', text: 'Paused while VectFox is off.' },
-            { tone: 'plain', text: 'Chat: 40 messages · vectorized: 38 messages' },
+            { tone: 'plain', text: 'Chat: 40 messages · read: 38 messages' },
         ]);
-        expect(linesOf({ ...live, state: 'partial', isOnForChat: false })[0]).toEqual({ tone: 'plain', text: 'Off for this chat.' });
+        expect(linesOf({ ...live, state: 'partial', isAutoSyncPaused: true })[0]).toEqual({ tone: 'plain', text: 'Paused for this chat.' });
     });
 
-    it('marks an up-to-date chat as success, naming a latest turn that waits to settle', () => {
+    it('marks a chat with nothing waiting as success, naming a latest turn that waits to settle', () => {
         expect(linesOf({ ...live, state: 'fully-vectorized', isLatestTurnSettling: true })).toEqual([
-            { tone: 'success', text: 'Up to date.' },
-            { tone: 'plain', text: 'Chat: 40 messages · vectorized: 38 messages · the latest turn waits to settle' },
+            { tone: 'success', text: 'Nothing waits for a pass.' },
+            { tone: 'plain', text: 'Chat: 40 messages · read: 38 messages · the latest turn waits to settle' },
         ]);
+    });
+
+    it('says messages wait for the next pass, as they do between passes, without a warning', () => {
+        expect(linesOf({ ...live, state: 'partial' })[0]).toEqual({ tone: 'success', text: 'Messages wait for the next pass.' });
+    });
+
+    it('shows how full the last prompt was against where a pass starts, and what the last pass committed', () => {
+        expect(linesOf({ ...live, state: 'partial', lastFullness: 0.623, thresholdPercent: 75, lastPassMessageCount: 24 })[1]).toEqual({
+            tone: 'plain',
+            text: 'Chat: 40 messages · read: 38 messages · last prompt: 62% of the room (a pass starts at 75%) · last pass: 24 messages',
+        });
     });
 
     it('warns about failed windows before a plain backlog, counting them', () => {
         expect(linesOf({ ...live, state: 'partial', unfinishedWindowCount: 1 })[0]).toEqual({ tone: 'warning', text: '1 window failed and holds no events. Resume in Vectorize Content sends them again.' });
         expect(linesOf({ ...live, state: 'partial', unfinishedWindowCount: 3 })[0].text).toBe('3 windows failed and hold no events. Resume in Vectorize Content sends them again.');
-        expect(linesOf({ ...live, state: 'partial' })[0]).toEqual({ tone: 'warning', text: 'Behind. The next auto-sync catches up.' });
     });
 
-    it('says a chat is shorter than what EventBase read, and what auto-sync, ghosting and Sync chat do then', () => {
+    it('says a chat is shorter than what EventBase read, and what the passes, Ghosting and Sync chat do then', () => {
         expect(linesOf({ ...live, state: 'vectorization-ahead', vectorizedCount: 52 })).toEqual([
             { tone: 'warning', text: 'This chat is shorter than what EventBase read.' },
             { tone: 'plain', text: 'Chat: 40 messages · read: 52 messages' },
-            { tone: 'plain', text: 'Messages were deleted, a summary replaced some, or the events came from a longer copy of this chat. Auto-sync goes on with the chat\'s new messages, and ghosting takes out only messages EventBase has read. Sync chat on the Action page reads what EventBase has not read.' },
+            { tone: 'plain', text: "Messages were deleted, a summary replaced some, or the events came from a longer copy of this chat. Passes go on with the chat's new messages, and Ghosting takes out only messages a pass has committed. Sync chat on the Action page reads what EventBase has not read." },
         ]);
     });
 

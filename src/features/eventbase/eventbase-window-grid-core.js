@@ -44,6 +44,21 @@ export function windowsInStretch(windows, { startFromMessage = 1, endAtMessage =
 }
 
 /**
+ * Where the window holding a message ends: the first message after it, on the grid of windows that start at
+ * firstWindowStart and every step after it.
+ *
+ * @param {number} messageIndex - The message, counted from 0
+ * @param {number} firstWindowStart - Where the first window starts
+ * @param {number} step - How far apart windows start
+ * @param {number} windowSize
+ * @returns {number} The window's end as an exclusive index; the message's own end when it lies before the first window
+ */
+export function windowEndHolding(messageIndex, firstWindowStart, step, windowSize) {
+    if (messageIndex < firstWindowStart) return messageIndex + 1;
+    return firstWindowStart + Math.floor((messageIndex - firstWindowStart) / step) * step + windowSize;
+}
+
+/**
  * How far apart a run's windows start: its window size less its overlap, the overlap held from 0 to one below the size.
  *
  * @param {number} windowSize

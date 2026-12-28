@@ -164,10 +164,10 @@ describe('getChatAutoSyncStatus — the collection it reports on', () => {
 
     it('carries its name, its auto-sync and how far EventBase has read: the tip, else the marker, else nothing known', async () => {
         mocks.collectionInUse.mockReturnValue({
-            collection: { collectionId: 'vf_eventbase_c1', registryKey: 'qdrant:vf_eventbase_c1', name: 'Harbor Keeper', isAutoSyncOn: true },
+            collection: { collectionId: 'vf_eventbase_c1', registryKey: 'qdrant:vf_eventbase_c1', name: 'Harbor Keeper', isAutoSyncPaused: false },
             reason: null, collections: [], lockedElsewhere: [],
         });
-        expect(await getChatAutoSyncStatus({})).toMatchObject({ collectionName: 'Harbor Keeper', isAutoSyncOn: true, readMessageCount: 4 });
+        expect(await getChatAutoSyncStatus({})).toMatchObject({ collectionName: 'Harbor Keeper', isAutoSyncPaused: false, readMessageCount: 4 });
         const { getAutoSyncMarker } = await import('../src/features/eventbase/eventbase-store.js');
         mocks.getVectorizationTip.mockReturnValue(undefined);
         getAutoSyncMarker.mockReturnValue(3);

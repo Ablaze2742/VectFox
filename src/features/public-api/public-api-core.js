@@ -73,22 +73,20 @@ export const PUBLIC_EDITABLE_EVENT_FIELDS = Object.freeze([
 ]);
 
 /**
- * The settings getSettingsSnapshot() reads by key, each public name with the setting it reads: ghosting, Summarizer
- * Injection and auto-sync's window. Beside them the snapshot gives `enabled`, VectFox's own switch, which is read
- * through its gate, `requestMarkEnabled`, the PublicAPI page's switch, read as the marker reads it
+ * The settings getSettingsSnapshot() reads by key, each public name with the setting it reads: the memory pass's
+ * threshold and watermark, the recap's size, and auto-sync's settle lag. Beside them the snapshot gives `enabled`,
+ * VectFox's own switch, which is read through its gate, `ghostingEnabled` and `summarizerInjectionEnabled`, which are
+ * on whenever VectFox is (their switches are gone), `requestMarkEnabled`, the PublicAPI page's switch, read as the marker reads it
  * (isOwnRequestMarkOn), and `writeQuestionsSuppressed`, Suppress all warnings, read as the write questions read it
  * (areWriteQuestionsSuppressed). A public name stays when its setting is renamed inside VectFox, and none of them is a
  * key or key ID.
  */
 export const PUBLIC_SETTINGS = Object.freeze({
-    ghostingEnabled: 'eventbase_ghost_enabled',
-    ghostingKeepRecent: 'eventbase_ghost_keep_recent',
-    ghostingBatchSize: 'eventbase_ghost_batch_size',
-    summarizerInjectionEnabled: 'summarizer_injection_enabled',
+    compactionThresholdPercent: 'compaction_threshold_percent',
+    compactionWatermarkPercent: 'compaction_watermark_percent',
     summarizerInjectionCount: 'summarizer_injection_count',
     summarizerInjectionFullDetail: 'summarizer_injection_full_detail',
     summarizerInjectionMaxChars: 'summarizer_injection_max_chars',
-    autoSyncWindowTurns: 'eventbase_autosync_window_turns',
     autoSyncSettleLag: 'eventbase_autosync_settle_lag',
 });
 
@@ -278,7 +276,7 @@ export function settingsSnapshotAnswer(settings, { isEnabled }) {
     return Object.freeze({
         ok: true,
         settings: Object.freeze({
-            enabled: isEnabled, ...listed, requestMarkEnabled: isOwnRequestMarkOn(settings),
+            enabled: isEnabled, ghostingEnabled: isEnabled, summarizerInjectionEnabled: isEnabled, ...listed, requestMarkEnabled: isOwnRequestMarkOn(settings),
             writeQuestionsSuppressed: areWriteQuestionsSuppressed(settings),
         }),
     });

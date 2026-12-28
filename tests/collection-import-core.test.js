@@ -27,7 +27,7 @@ const RELEASED_FILE_SETTINGS = {
     temporalDecay: { enabled: false, mode: 'exponential', halfLife: 50, linearRate: 0.01, minRelevance: 0.3 },
 };
 const FILE_SETTINGS = { storyEntityMerges: { Rose: ['Rosie', 'Miss Rose'] }, storyEntityHiddenNames: ['Waitress'] };
-const EMPTY_META = { enabled: true, autoSync: false, displayName: null, storyEntityMerges: {}, storyEntityHiddenNames: [] };
+const EMPTY_META = { enabled: true, autoSyncPaused: false, displayName: null, storyEntityMerges: {}, storyEntityHiddenNames: [] };
 const NOTHING_HERE = { chunkCount: 0, hasStoryLinks: false, meta: EMPTY_META, chatLockCount: 0, characterLockCount: 0 };
 const MERGES_HERE = { Tamsin: ['Tam'], Heron: ['the captain', 'Captain Heron'] };
 
@@ -92,7 +92,7 @@ describe('describeImportOverCollection', () => {
             meta: {
                 ...EMPTY_META,
                 enabled: false,
-                autoSync: true,
+                autoSyncPaused: true,
                 displayName: 'Tamsin, first voyage',
                 storyEntityMerges: MERGES_HERE,
                 storyEntityHiddenNames: ['Guard', 'Sailor'],
@@ -111,7 +111,7 @@ describe('describeImportOverCollection', () => {
                 { text: "Entity-Lore's record of the entries it wrote:", name: "with the file's" },
                 { text: 'Name:', name: 'Tamsin, first voyage, with Tamsin at sea' },
                 { text: 'Locked to:', name: '2 chats and 1 character, unlocked' },
-                { text: 'Auto-sync:', name: 'on, turned off' },
+                { text: 'Auto-sync:', name: 'paused, resumed' },
                 { text: 'Paused:', name: 'yes, resumed' },
             ],
             kept: [],

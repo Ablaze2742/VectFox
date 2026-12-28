@@ -18,7 +18,7 @@ VectFox is a memory extension for SillyTavern, made for long stories. It pulls t
   - [StoryArc](#storyarc)
   - [LoreBase](#lorebase)
   - [Entity-Lore, NPC entries written for you](#entity-lore-npc-entries-written-for-you)
-  - [Recent memory and ghosting](#recent-memory-and-ghosting)
+  - [Recent memory and memory passes](#recent-memory-and-memory-passes)
   - [Agent Mode](#agent-mode)
   - [True multi-language support](#true-multi-language-support)
   - [SillyTavern connection profiles](#sillytavern-connection-profiles)
@@ -177,19 +177,19 @@ It's on the **Entity-Lore** tab of VectFox's **WorldInfo** page. **Use Entity-Lo
 
 ![The Entity-Lore tab](image/entity-lore.webp)
 
-### Recent memory and ghosting
+### Recent memory and memory passes
 
-**For almost ALL installation, you should turn on auto sync, summarizer and ghosting in default setting.  It will save a lot of token.**
+**Nothing to turn on: memory passes keep the prompt small by themselves, and they save a lot of tokens.**
 
-The search answers "which old event matters for this message?". But a reply also needs to know what just happened over the last few turns, and that shouldn't have to win a search to get in.
+The search answers "which old event matters for this message?". But a reply also needs to know the story so far and what just happened, and that shouldn't have to win a search to get in.
 
-So **Summarizer Injection** puts the newest events, 15 by default, into every prompt, in story order. And once those are there, the raw text of the older messages is just paid for twice. **Ghosting** takes the older messages EventBase already read out of the prompt, and their events stand in for them. Your chat file is never touched.
+So once a reply's prompt reaches 75% of SillyTavern's room (**Context Size** less **Response length**), VectFox runs a **memory pass**: it reads the oldest unread messages, updates a **rolling summary** built on the EventBase model, builds a **recap** of the newest events, and takes everything it read out of the prompt (**Ghosting**). Your chat file is never touched, apart from a small record on 1 message.
 
-Basically, a 2,000-message story sends about the same number of raw messages as a 200-message one. [Recent memory and ghosting](Doc/features/recent-memory.md) explains both.
+Basically, a 2,000-message story sends about the same as a 200-message one. [Recent memory and memory passes](Doc/features/recent-memory.md) explains it.
 
-Both are on the **AutoSync** page, and both are off by default. **Inject recent events** turns on Summarizer Injection, and **Events to inject** sets how many go in, 15 by default. **Ghost vectorized messages** turns on Ghosting, which needs Summarizer Injection on, and **Messages kept verbatim** sets how many of the newest messages stay word for word, 1 by default.
+On the **AutoSync** page, **Pass threshold** sets when a pass starts, 75% by default, and **Unread messages after a pass** sets how much stays unread when it ends, 35% by default. The summary's prompt, length and model calls are on the **ChatHistory** page.
 
-![Summarizer Injection and Ghosting on the AutoSync page](image/recent-memory.webp)
+![Memory passes on the AutoSync page](image/recent-memory.webp)
 
 ### Agent Mode
 
@@ -257,9 +257,9 @@ You need 3 things:
 1. Make 2 connection profiles in SillyTavern: one for embedding, one for the model that writes the events.
 2. Open VectFox, and on the **Core** page pick the backend, the 2 profiles, and your story's language under **CJK tokenizer**.
 3. Open your chat, and on the **Action** page press **Vectorize content**, then **Vectorize**. You HAVE to do this once, to build the first database.
-4. Turn on **Auto-sync this chat** on the **AutoSync** page, and VectFox keeps up with the chat from there.
+4. Nothing to turn on: VectFox keeps up with the chat from there, in memory passes.
 
-Then turn on what you want: StoryArc, LoreBase, Entity-Lore, Summarizer Injection. [First setup](Doc/getting-started/first-setup.md) walks through each step, with the models I recommend.
+Then turn on what you want: StoryArc, LoreBase, Entity-Lore. [First setup](Doc/getting-started/first-setup.md) walks through each step, with the models I recommend.
 
 Step 3's **Vectorize content** is on the **Memory** card of the **Action** page. The same card has **Sync chat**, which reads the messages EventBase hasn't read yet, and the **Database Browser** and **Text Cleaning**, which [Tools on the Action page](Doc/features/action-page-tools.md) explains.
 
@@ -281,14 +281,14 @@ The 3 that come up the most:
 | --- | --- |
 | [Install](Doc/getting-started/install.md) | Qdrant, the extension, the Similharity plugin, and updates |
 | [Qdrant on your own computer](Doc/getting-started/qdrant-local.md) | Running Qdrant in Docker on Windows, Linux or macOS |
-| [First setup](Doc/getting-started/first-setup.md) | Profiles, the Core page, the first vectorize, and auto-sync |
+| [First setup](Doc/getting-started/first-setup.md) | Profiles, the Core page, the first vectorize, and memory passes |
 | [FAQ and troubleshooting](Doc/getting-started/faq.md) | The questions people ask, and what to check when something breaks |
 | [Types of memory in SillyTavern](Doc/getting-started/types-of-memory.md) | The 4 kinds of memory a story needs, and what keeps each one |
 | [Writing lorebook entries](Doc/getting-started/writing-lorebook-entries.md) | 1 entry per character, place and backstory, and how a keyword entry comes and goes |
 | [EventBase](Doc/features/eventbase.md) | How the events get written, and why they need a vector database |
 | [The search](Doc/features/search.md) | The 3 search paths, the backends, and Agent Mode |
-| [Recent memory and ghosting](Doc/features/recent-memory.md) | Summarizer Injection and Ghosting |
-| [Vectorizing a chat](Doc/features/vectorizing.md) | Vectorize Content, auto-sync, reading part of a chat again, and collections |
+| [Recent memory and memory passes](Doc/features/recent-memory.md) | Memory passes, the rolling summary, the recap and Ghosting |
+| [Vectorizing a chat](Doc/features/vectorizing.md) | Vectorize Content, memory passes, reading part of a chat again, and collections |
 | [StoryArc](Doc/features/story-arc.md) | Threads, links, and what StoryArc does with a question about the past |
 | [LoreBase](Doc/features/lorebase.md) | How LoreBase picks your lorebook entries, and every button |
 | [Entity-Lore](Doc/features/entity-lore.md) | The NPC entries Entity-Lore writes and keeps up to date |

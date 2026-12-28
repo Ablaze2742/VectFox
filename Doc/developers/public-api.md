@@ -258,22 +258,21 @@ It's a copy of the moment you ask, and the user can change a setting any time. S
 | Setting | What it is |
 |---|---|
 | `enabled` | VectFox's own on/off switch. Off, VectFox adds nothing to the prompt, takes nothing out and doesn't auto-sync |
-| `ghostingEnabled` | Ghosting: VectFox takes the old messages it has already read into events out of the prompt it sends, and the events stand in for them. The chat itself stays as it is. It only acts while `summarizerInjectionEnabled` is on too |
-| `ghostingKeepRecent` | How many of the latest messages ghosting always keeps |
-| `ghostingBatchSize` | How many messages ghosting takes out at a time. Above 1, the start of the prompt stays the same for a while, which keeps a provider's prompt cache working |
-| `summarizerInjectionEnabled` | Summarizer Injection: VectFox sends the most recent events every turn |
-| `summarizerInjectionCount` | How many of the most recent events it sends |
-| `summarizerInjectionFullDetail` | `true` sends each event with its details, `false` its summary only |
-| `summarizerInjectionMaxChars` | The most characters that block may take, `0` for no limit |
-| `autoSyncWindowTurns` | How many turns auto-sync reads at a time. While Summarizer Injection is on, it's held at 1 |
-| `autoSyncSettleLag` | `true` when auto-sync waits for a turn to stop being swipeable before it reads it |
+| `ghostingEnabled` | Ghosting: VectFox takes the messages a memory pass has read into events out of the prompt it sends, and the pass's summary and recap stand in for them. The chat itself stays as it is. It has no switch any more, so it's `true` whenever `enabled` is |
+| `summarizerInjectionEnabled` | The summary and recap block at the top of the chat history. It has no switch any more, so it's `true` whenever `enabled` is |
+| `compactionThresholdPercent` | How full the room SillyTavern leaves for the prompt (Context Size less Response length) a reply's prompt must be before VectFox starts a memory pass, as a percentage |
+| `compactionWatermarkPercent` | How much of that room the unread messages may fill once a pass has read the rest, as a percentage |
+| `summarizerInjectionCount` | How many of the most recent events the recap a pass builds holds |
+| `summarizerInjectionFullDetail` | `true` puts each event in the recap with its details, `false` its summary only |
+| `summarizerInjectionMaxChars` | The most characters that recap may take, `0` for no limit |
+| `autoSyncSettleLag` | `true` when a pass leaves the latest exchange, two messages, unread until a newer message comes |
 | `requestMarkEnabled` | `true` when VectFox puts its mark on its LLM requests (see VectFox's own LLM calls). It's the user's switch, so you can read it, but nothing in the API changes it |
 | `writeQuestionsSuppressed` | `true` when the user has Suppress all warnings on, so other extensions' writes go through with no question, deletes included (see Writing to VectFox). It's the user's setting too, and nothing in the API changes it |
 
 ```js
 const answer = VectFox.getSettingsSnapshot();
-if (answer.ok && answer.settings.enabled && answer.settings.ghostingEnabled && answer.settings.summarizerInjectionEnabled) {
-    console.log(`VectFox keeps the latest ${answer.settings.ghostingKeepRecent} messages and takes out the rest it has read`);
+if (answer.ok && answer.settings.enabled) {
+    console.log(`VectFox starts a memory pass when a reply's prompt fills ${answer.settings.compactionThresholdPercent}% of the room`);
 }
 ```
 

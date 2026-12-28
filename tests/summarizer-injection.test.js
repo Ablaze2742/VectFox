@@ -1,23 +1,21 @@
 /**
- * Summarizer Injection (Feature B) — runSummarizerInjection contract, plus the
- * master-switch gate on refreshWorldInfoEntryDepthCache (the ghosting WI scan-depth
- * cache lives in the same module).
+ * The summary and recap block and Ghosting (src/features/eventbase/summarizer-injection.js; plans/compaction.md): the
+ * recap a pass builds (buildSummarizerInjection), the block at the top of the chat history (setTopBlock), what the
+ * Action page previews (storedTopBlockOf), and the master-switch gate on refreshWorldInfoEntryDepthCache (the ghosting
+ * WI scan-depth cache lives in the same module).
  *
- * Locks in the part most prone to silent breakage: sort by source_window_end
- * desc → slice top N → render chronologically inside <VectFoxSummarizer> tags →
- * strip [EVENT_TYPE] prefixes, plus the self-clearing early-exits: the collection
- * is the chat's collection in use, from the one route (collectionInUse), and with
- * none in use, or the one in use paused, nothing is read (D18). An injection
- * whose read settles past the reply step's bound injects nothing. The depth
- * refresh must not load lorebooks while VectFox is disabled, and must warn
- * instead of failing silently. Ghosting takes each older message the collection
- * in use has read, by its hash, out of SillyTavern's prompt copy, also after a
- * message it read left the chat, finding each by the number SillyTavern gives it,
- * keeps a summary and a message it has not read where they are, and at a batch
- * size above 1 moves its boundary only in whole batches, so the prompt's opening
- * stays the same between moves. It lists the windows the collection's events show
- * only while ghosting is on, and goes by which messages were read when the reply
- * step took it, before the recap, so a window read while the recap is built stays.
+ * Locks in the part most prone to silent breakage: sort by source_window_end desc → slice top N → render
+ * chronologically inside <VectFoxSummarizer> tags, each line labelled #N → strip [EVENT_TYPE] prefixes, plus the
+ * early-exits: the collection is the chat's collection in use, from the one route (collectionInUse), and with none in
+ * use, or the one in use paused, nothing is read (D18). A recap whose read settles past its run's bound builds nothing.
+ * The top block sits at the depth of the messages left after Ghosting and is cleared when it has no text. The depth
+ * refresh must not load lorebooks while VectFox is disabled, and must warn instead of failing silently. Ghosting takes
+ * the messages up to the boundary the newest pass record sets that the collection in use has read, by their hashes, out
+ * of SillyTavern's prompt copy, also after a message it read left the chat, finding each by the number SillyTavern
+ * gives it, keeps a summary and a message it has not read where they are, never takes the latest message nor a message
+ * World Info scans, and takes nothing out with no pass record, so the prompt's opening changes only when a pass commits.
+ * It lists the windows the collection's events show only while VectFox is on, and goes by which messages were read when
+ * the reply step took it, so a window read while a pass runs stays.
  *
  * summarizer-injection.js's imports are mocked (same pattern as backend-manager.test.js),
  * except feature-gate.js and constants.js, which stay real.
@@ -31,10 +29,11 @@ const mocks = vi.hoisted(() => ({
     listChunks: vi.fn(),
     getChatUUID: vi.fn(() => 'uuid-1'),
     collectionInUse: vi.fn(),
+    findPassRecord: vi.fn(),
 }));
 const IN_USE = { collection: { collectionId: 'c', registryKey: 'k', isPaused: false }, reason: null, collections: [], lockedElsewhere: [] };
 
-vi.mock('../../../../../script.js', () => ({ setExtensionPrompt: mocks.setExtensionPrompt }));
+vi.mock('../../../../../script.js', () => ({ setExtensionPrompt: mocks.setExtensionPrompt, extension_prompt_types: { IN_CHAT: 1 } }));
 // Host modules that summarizer-injection.js imports but the tests don't drive.
 // They don't exist in the repo (ST provides them at runtime) and an unmocked
 // host module throws on import (vitest.config.js), so stub them here.
@@ -46,6 +45,8 @@ vi.mock('../src/shared/collection-ids.js', () => ({
     getChatUUID: mocks.getChatUUID,
     resolveBackendForCollection: (id) => ({ backend: null, collectionId: id }),
 }));
+// The pass record the Action page's preview reads.
+vi.mock('../src/features/eventbase/compaction.js', () => ({ findPassRecord: mocks.findPassRecord }));
 vi.mock('../src/features/eventbase/eventbase-store.js', () => ({
     messageReadCheckOf: vi.fn(), messageReadCheckAsItStands: vi.fn(), loadEventWindows: vi.fn(),
 }));
@@ -58,13 +59,14 @@ vi.mock('../src/sillytavern/log.js', () => ({ log: { warn() {}, error() {}, doma
 
 // SillyTavern modules the feature barrels reach; nothing this test runs uses them. SECRET_KEYS is
 // read when embedding/providers.js loads.
-vi.mock('../../../../openai.js', () => ({}));
+vi.mock('../../../../openai.js', () => ({ promptManager: null }));
+vi.mock('../../../../tokenizers.js', () => ({ countTokensOpenAIAsync: vi.fn(), getTokenCountAsync: vi.fn() }));
 vi.mock('../../../../secrets.js', () => ({ SECRET_KEYS: {} }));
 vi.mock('../../../../textgen-settings.js', () => ({}));
 
 import {
-    applyGhosting, loadMessagesReadForGhosting, messagesReadForGhosting, runSummarizerInjection, buildSummarizerInjection,
-    refreshWorldInfoEntryDepthCache,
+    applyGhosting, loadMessagesReadForGhosting, messagesReadForGhosting, buildSummarizerInjection, refreshWorldInfoEntryDepthCache,
+    setTopBlock, storedTopBlockOf,
 } from '../src/features/eventbase/summarizer-injection.js';
 import { RunEndedError, runWithinTimeLimit, startTimedRun } from '../src/shared/timed-run.js';
 import { resetRetrievalFailureNotifications } from '../src/shared/model-config-notifier.js';
@@ -76,7 +78,7 @@ import { openChatStoryOrder, setMessageSource } from '../src/shared/chat-message
 import { log } from '../src/sillytavern/log.js';
 
 const SETTINGS = (over = {}) => ({
-    summarizer_injection_enabled: true,
+    enabled: true,
     summarizer_injection_count: 30,
     summarizer_injection_full_detail: false, // summary-only for the format/sort tests
     position: 1,
@@ -86,8 +88,6 @@ const SETTINGS = (over = {}) => ({
 });
 const ev = (swe, text, extra = {}) => ({ text, metadata: { eventbase: true, source_window_end: swe, ...extra } });
 const lastInjected = () => mocks.setExtensionPrompt.mock.calls.at(-1);
-/** The Summarizer's read as the reply step runs it, in a run with no time limit. */
-const runSummarizer = (settings, inUse = null) => runSummarizerInjection(settings, inUse, startTimedRun({ name: 'Summarizer read', timeLimitMs: null }));
 /** Ghosting's read as the reply step runs it, in a run with no time limit. */
 const loadGhostingReads = (settings, inUse) => loadMessagesReadForGhosting(settings, inUse, startTimedRun({ name: 'Ghosting read', timeLimitMs: null }));
 // SillyTavern's prompt copy of a chat, as its interceptors get it: the chat less its hidden messages (a hidden one with
@@ -109,113 +109,76 @@ beforeEach(() => {
     mocks.listChunks.mockReset();
     mocks.getChatUUID.mockReturnValue('uuid-1');
     mocks.collectionInUse.mockReset().mockReturnValue(IN_USE);
+    mocks.findPassRecord.mockReset();
 });
 
-describe('runSummarizerInjection', () => {
-    it('clears the slot and no-ops when disabled', async () => {
-        const r = await runSummarizer(SETTINGS({ summarizer_injection_enabled: false }));
-        expect(r.injected).toBe(0);
-        expect(mocks.setExtensionPrompt).toHaveBeenCalledWith('3_vectfox_summarizer', '', 1, 4, false);
-        expect(mocks.listChunks).not.toHaveBeenCalled();
-    });
+describe('buildSummarizerInjection (the recap a pass stores)', () => {
+    const NOTE = 'The newest recorded events, oldest → newest. Each line starts with its position in the conversation: a smaller # happened earlier. Do not quote these numbers.';
+    const BLOCK = body => `<VectFoxSummarizer>\n${NOTE}\n${body}\n</VectFoxSummarizer>`;
 
-    it('clears the slot when no chat is open', async () => {
+    it('says why it has nothing while there is no chat, none is in use, or the one in use is paused', async () => {
         mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'no-chat', collections: [], lockedElsewhere: [] });
-        const r = await runSummarizer(SETTINGS());
-        expect(r.injected).toBe(0);
-        expect(lastInjected()).toEqual(['3_vectfox_summarizer', '', 1, 4, false]);
-    });
+        expect(await buildSummarizerInjection(SETTINGS())).toMatchObject({ count: 0, text: '', reason: 'no-chat' });
 
-    it('clears the slot, reading nothing, while the chat has collections and none in use', async () => {
-        mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'none-in-use', collections: [{ registryKey: 'k' }], lockedElsewhere: [] });
-        const r = await runSummarizer(SETTINGS());
-        expect(r.injected).toBe(0);
-        expect(lastInjected()[1]).toBe('');
-        expect(mocks.listChunks).not.toHaveBeenCalled();
-    });
-
-    it('clears the slot, reading nothing, while the collection in use is paused', async () => {
-        mocks.collectionInUse.mockReturnValue({ ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } });
-        const r = await runSummarizer(SETTINGS());
-        expect(r.injected).toBe(0);
-        expect(mocks.listChunks).not.toHaveBeenCalled();
-    });
-
-    it('reads the collection the reply step resolved, asking the route nothing', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [ev(2, 'X')] });
-        const r = await runSummarizer(SETTINGS(), { ...IN_USE, collection: { ...IN_USE.collection, collectionId: 'c2' } });
-        expect(r.injected).toBe(1);
-        expect(mocks.collectionInUse).not.toHaveBeenCalled();
-        expect(mocks.listChunks.mock.calls[0][0]).toBe('c2');
-    });
-
-    it('clears when the collection has no events', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [] });
-        const r = await runSummarizer(SETTINGS());
-        expect(r.injected).toBe(0);
-        expect(lastInjected()[1]).toBe('');
-    });
-
-    it('injects top-N by source_window_end desc, chronological, in <VectFoxSummarizer>, prefixes stripped', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [
-            ev(2, '[MOVE] A'), ev(8, '[TALK] D'), ev(4, '[MOVE] B'), ev(6, 'C'),
-        ] });
-        const r = await runSummarizer(SETTINGS({ summarizer_injection_count: 3 }));
-        expect(r.injected).toBe(3);
-        const [tag, text] = lastInjected();
-        expect(tag).toBe('3_vectfox_summarizer');
-        // top-3 by swe desc = D(8), C(6), B(4); rendered chronological with recency tags
-        expect(text).toBe('<VectFoxSummarizer>\n(3 turns ago) B\n(2 turns ago) C\n(latest turn) D\n</VectFoxSummarizer>');
-    });
-
-    it('events sharing a source_window_end (multiple per turn) share one recency label', async () => {
-        // Two events at 2119 (same turn) + one at 2113. Both 2119s must read "latest turn".
-        mocks.listChunks.mockResolvedValue({ items: [ev(2119, 'A'), ev(2113, 'C'), ev(2119, 'B')] });
-        const r = await runSummarizer(SETTINGS({ summarizer_injection_count: 10 }));
-        expect(r.injected).toBe(3);
-        expect(lastInjected()[1]).toBe('<VectFoxSummarizer>\n(2 turns ago) C\n(latest turn) B\n(latest turn) A\n</VectFoxSummarizer>');
-    });
-
-    it('injects all when fewer events than N exist (no padding)', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [ev(2, 'X'), ev(4, 'Y')] });
-        const r = await runSummarizer(SETTINGS({ summarizer_injection_count: 10 }));
-        expect(r.injected).toBe(2);
-        expect(lastInjected()[1]).toBe('<VectFoxSummarizer>\n(2 turns ago) X\n(latest turn) Y\n</VectFoxSummarizer>');
-    });
-
-    it('clamps count to 50', async () => {
-        mocks.listChunks.mockResolvedValue({ items: Array.from({ length: 60 }, (_, i) => ev(i, 'e' + i)) });
-        const r = await runSummarizer(SETTINGS({ summarizer_injection_count: 999 }));
-        expect(r.injected).toBe(50);
-        // open tag + 50 summary lines + close tag
-        expect(lastInjected()[1].split('\n').length).toBe(52);
-    });
-
-    it('ignores non-eventbase items (e.g. metadata:{} from standard+no-plugin)', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [{ text: 'hash-only', metadata: {} }, ev(2, 'real')] });
-        const r = await runSummarizer(SETTINGS());
-        expect(r.injected).toBe(1);
-        expect(lastInjected()[1]).toBe('<VectFoxSummarizer>\n(latest turn) real\n</VectFoxSummarizer>');
-    });
-});
-
-describe('buildSummarizerInjection (the Summarizer preview path)', () => {
-    it('says why it has nothing while the chat has collections and none in use, and that the one in use is paused', async () => {
         mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'none-in-use', collections: [{ registryKey: 'k' }], lockedElsewhere: [] });
         expect(await buildSummarizerInjection(SETTINGS())).toMatchObject({
             count: 0, reason: 'none-in-use', problem: 'No collection is in use in this chat, so Summarizer Injection reads nothing.',
         });
         mocks.collectionInUse.mockReturnValue({ ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } });
         expect(await buildSummarizerInjection(SETTINGS())).toMatchObject({ count: 0, reason: 'paused' });
+        expect(mocks.listChunks).not.toHaveBeenCalled();
     });
 
-    it('computes the would-be content even when the feature is DISABLED (never injects)', async () => {
-        mocks.listChunks.mockResolvedValue({ items: [ev(4, 'Y'), ev(2, 'X')] });
-        const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_enabled: false, summarizer_injection_count: 5 }));
-        expect(out.count).toBe(2);
-        expect(out.text).toBe('<VectFoxSummarizer>\n(2 turns ago) X\n(latest turn) Y\n</VectFoxSummarizer>');
-        // Preview must NOT touch the prompt slot.
+    it('reports a reason on empty outcomes', async () => {
+        mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'no-collection', collections: [], lockedElsewhere: [] });
+        expect(await buildSummarizerInjection(SETTINGS())).toMatchObject({ count: 0, text: '', reason: 'no-collection' });
+        mocks.collectionInUse.mockReturnValue(IN_USE);
+        mocks.listChunks.mockResolvedValue({ items: [] });
+        expect(await buildSummarizerInjection(SETTINGS())).toMatchObject({ count: 0, text: '', reason: 'no-events' });
+    });
+
+    it('reads the collection the caller resolved, asking the route nothing, and never touches the prompt', async () => {
+        mocks.listChunks.mockResolvedValue({ items: [ev(2, 'X')] });
+        const out = await buildSummarizerInjection(SETTINGS(), { ...IN_USE, collection: { ...IN_USE.collection, collectionId: 'c2' } });
+        expect(out.count).toBe(1);
+        expect(mocks.collectionInUse).not.toHaveBeenCalled();
+        expect(mocks.listChunks.mock.calls[0][0]).toBe('c2');
         expect(mocks.setExtensionPrompt).not.toHaveBeenCalled();
+    });
+
+    it('takes the top N by source_window_end desc, renders them chronologically, each labelled with its message number, prefixes stripped', async () => {
+        mocks.listChunks.mockResolvedValue({ items: [ev(2, '[MOVE] A'), ev(8, '[TALK] D'), ev(4, '[MOVE] B'), ev(6, 'C')] });
+        const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_count: 3 }));
+        expect(out.count).toBe(3);
+        // top-3 by swe desc = D(8), C(6), B(4), rendered oldest first, under a header saying how to read the numbers
+        expect(out.text).toBe(BLOCK('- #4: B\n- #6: C\n- #8: D'));
+    });
+
+    it('labels an event with its first message, where it has one, as StoryArc does', async () => {
+        mocks.listChunks.mockResolvedValue({ items: [ev(9, 'A', { source_window_start: 8 })] });
+        expect((await buildSummarizerInjection(SETTINGS())).text).toBe(BLOCK('- #8: A'));
+    });
+
+    it('takes all when fewer events than N exist (no padding)', async () => {
+        mocks.listChunks.mockResolvedValue({ items: [ev(2, 'X'), ev(4, 'Y')] });
+        const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_count: 10 }));
+        expect(out.count).toBe(2);
+        expect(out.text).toBe(BLOCK('- #2: X\n- #4: Y'));
+    });
+
+    it('clamps count to 50', async () => {
+        mocks.listChunks.mockResolvedValue({ items: Array.from({ length: 60 }, (_, i) => ev(i, 'e' + i)) });
+        const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_count: 999 }));
+        expect(out.count).toBe(50);
+        // open tag + header + 50 lines + close tag
+        expect(out.text.split('\n').length).toBe(53);
+    });
+
+    it('ignores non-eventbase items (e.g. metadata:{} from standard+no-plugin)', async () => {
+        mocks.listChunks.mockResolvedValue({ items: [{ text: 'hash-only', metadata: {} }, ev(2, 'real')] });
+        const out = await buildSummarizerInjection(SETTINGS());
+        expect(out.count).toBe(1);
+        expect(out.text).toBe(BLOCK('- #2: real'));
     });
 
     it('char budget keeps the most-recent events and drops the oldest overflow', async () => {
@@ -228,8 +191,8 @@ describe('buildSummarizerInjection (the Summarizer preview path)', () => {
         const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_count: 6, summarizer_injection_max_chars: 80 }));
         expect(out.count).toBeLessThan(6);          // trimmed
         expect(out.count).toBeGreaterThanOrEqual(1);
-        expect(out.text).toContain('(latest turn) AAAAAAAAAAAAAAAAAAAA'); // newest always kept
-        expect(out.text).not.toContain('FFFFFFFFFFFFFFFFFFFF');           // oldest dropped
+        expect(out.text).toContain('- #10: AAAAAAAAAAAAAAAAAAAA'); // newest always kept
+        expect(out.text).not.toContain('FFFFFFFFFFFFFFFFFFFF');    // oldest dropped
     });
 
     it('always includes the latest event even if it alone exceeds the budget', async () => {
@@ -244,12 +207,6 @@ describe('buildSummarizerInjection (the Summarizer preview path)', () => {
         mocks.listChunks.mockResolvedValue({ items: Array.from({ length: 40 }, (_, i) => ev(i, 'e'.repeat(100))) });
         const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_count: 40, summarizer_injection_max_chars: 0 }));
         expect(out.count).toBe(40);
-    });
-
-    it('reports a reason on empty outcomes', async () => {
-        mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'no-collection', collections: [], lockedElsewhere: [] });
-        const out = await buildSummarizerInjection(SETTINGS());
-        expect(out).toMatchObject({ count: 0, text: '', reason: 'no-collection' });
     });
 
     it('fetches the whole collection (not a small sample) so the true most-recent N are found', async () => {
@@ -270,7 +227,7 @@ describe('buildSummarizerInjection (the Summarizer preview path)', () => {
         const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_full_detail: false, summarizer_injection_count: 3 }));
         expect(out.count).toBe(3);
         // top-3 by swe = 2119, 2113, 2111; rendered chronological
-        expect(out.text).toBe('<VectFoxSummarizer>\n(3 turns ago) third\n(2 turns ago) second\n(latest turn) newest\n</VectFoxSummarizer>');
+        expect(out.text).toBe(BLOCK('- #2111: third\n- #2113: second\n- #2119: newest'));
     });
 
     it('full-detail mode lists structured fields (content-only) under each summary', async () => {
@@ -285,9 +242,8 @@ describe('buildSummarizerInjection (the Summarizer preview path)', () => {
         ] });
         const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_full_detail: true, summarizer_injection_count: 1 }));
         expect(out.count).toBe(1);
-        expect(out.text).toBe([
-            '<VectFoxSummarizer>',
-            '(latest turn) Pact sealed',
+        expect(out.text).toBe(BLOCK([
+            '- #8: tension rose Pact sealed alliance formed',
             '  Cause: tension rose',
             '  Result: alliance formed',
             '  Characters: Heron, Engni',
@@ -298,22 +254,82 @@ describe('buildSummarizerInjection (the Summarizer preview path)', () => {
             '  Keywords: pact, accord',
             '  Open threads: who funds it?',
             '  Message index: 8',
-            '</VectFoxSummarizer>',
-        ].join('\n'));
+        ].join('\n')));
     });
 
     it('full-detail mode omits empty fields (compact for sparse events)', async () => {
         mocks.listChunks.mockResolvedValue({ items: [
-            ev(4, 'just a summary', { cause: '', result: '   ', items: [], concepts: [null, ''], keywords: ['k1'] }),
+            ev(4, 'just a summary', { cause: '', result: '', items: [], concepts: [null, ''], keywords: ['k1'] }),
         ] });
         const out = await buildSummarizerInjection(SETTINGS({ summarizer_injection_full_detail: true }));
-        expect(out.text).toBe([
-            '<VectFoxSummarizer>',
-            '(latest turn) just a summary',
-            '  Keywords: k1',
-            '  Message index: 4',
-            '</VectFoxSummarizer>',
-        ].join('\n'));
+        expect(out.text).toBe(BLOCK(['- #4: just a summary', '  Keywords: k1', '  Message index: 4'].join('\n')));
+    });
+});
+
+describe('setTopBlock', () => {
+    const RECORD = { summary: 'Mara and Orrin reached the harbor.', recap: '<VectFoxSummarizer>\n- #4: Mara finds a key\n</VectFoxSummarizer>' };
+
+    it('puts the summary in its template, a blank line and the recap in the Summarizer slot, in chat at the depth of the messages left', () => {
+        expect(setTopBlock(SETTINGS(), RECORD, 12)).toEqual({ isSet: true });
+        expect(mocks.setExtensionPrompt).toHaveBeenCalledWith(
+            '3_vectfox_summarizer',
+            `[Summary: Mara and Orrin reached the harbor.]\n\n${RECORD.recap}`,
+            1, 12, false,
+        );
+    });
+
+    it('puts the block deeper than the chat even with nothing left but the latest message, never at depth 0', () => {
+        setTopBlock(SETTINGS(), RECORD, 0);
+        expect(lastInjected()[3]).toBe(1);
+    });
+
+    it('fills the template the settings give, and the default one while the setting is empty', () => {
+        setTopBlock(SETTINGS({ rolling_summary_template: 'Story so far: {{summary}}' }), RECORD, 5);
+        expect(lastInjected()[1]).toBe(`Story so far: ${RECORD.summary}\n\n${RECORD.recap}`);
+        setTopBlock(SETTINGS({ rolling_summary_template: '  ' }), RECORD, 5);
+        expect(lastInjected()[1]).toBe(`[Summary: ${RECORD.summary}]\n\n${RECORD.recap}`);
+    });
+
+    it('puts the part there is when the other is empty', () => {
+        setTopBlock(SETTINGS(), { summary: '', recap: RECORD.recap }, 5);
+        expect(lastInjected()[1]).toBe(RECORD.recap);
+        setTopBlock(SETTINGS(), { summary: RECORD.summary, recap: '' }, 5);
+        expect(lastInjected()[1]).toBe(`[Summary: ${RECORD.summary}]`);
+    });
+
+    it('clears the slot with no pass record, or a record with neither part', () => {
+        expect(setTopBlock(SETTINGS(), null, 5)).toEqual({ isSet: false });
+        expect(lastInjected()).toEqual(['3_vectfox_summarizer', '', 1, 4, false]);
+        expect(setTopBlock(SETTINGS(), { summary: ' ', recap: '' }, 5)).toEqual({ isSet: false });
+        expect(lastInjected()[1]).toBe('');
+    });
+});
+
+describe('storedTopBlockOf (the Action page\'s preview)', () => {
+    const RECORD = { summary: 'They reached the harbor.', recap: 'RECAP', committedAt: '2026-12-01T10:00:00.000Z', messagesCommitted: 24 };
+
+    it('gives the block of the newest valid pass record, and the pass that built it', () => {
+        mocks.findPassRecord.mockReturnValue({ record: RECORD, chatIndex: 12 });
+        expect(storedTopBlockOf(SETTINGS())).toEqual({
+            text: '[Summary: They reached the harbor.]\n\nRECAP', chatIndex: 12, committedAt: RECORD.committedAt, messagesCommitted: 24, reason: undefined,
+        });
+        expect(mocks.findPassRecord).toHaveBeenCalledWith('k');
+        expect(mocks.setExtensionPrompt).not.toHaveBeenCalled();
+    });
+
+    it('says no pass has run in a chat with none', () => {
+        mocks.findPassRecord.mockReturnValue(null);
+        expect(storedTopBlockOf(SETTINGS())).toEqual({ text: '', reason: 'no-record' });
+    });
+
+    it('says why it has nothing with no chat, none in use or the one in use paused, reading no record', () => {
+        mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'no-chat', collections: [], lockedElsewhere: [] });
+        expect(storedTopBlockOf(SETTINGS())).toEqual({ text: '', reason: 'no-chat' });
+        mocks.collectionInUse.mockReturnValue({ collection: null, reason: 'none-in-use', collections: [{ registryKey: 'k' }], lockedElsewhere: [] });
+        expect(storedTopBlockOf(SETTINGS())).toMatchObject({ text: '', reason: 'none-in-use', problem: 'No collection is in use in this chat, so the summary and recap read nothing.' });
+        mocks.collectionInUse.mockReturnValue({ ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } });
+        expect(storedTopBlockOf(SETTINGS())).toEqual({ text: '', reason: 'paused' });
+        expect(mocks.findPassRecord).not.toHaveBeenCalled();
     });
 });
 
@@ -345,31 +361,89 @@ describe('refreshWorldInfoEntryDepthCache', () => {
 });
 
 describe('applyGhosting and the collection in use', () => {
-    const GHOSTING = { eventbase_ghost_enabled: true, summarizer_injection_enabled: true, eventbase_ghost_keep_recent: 1 };
+    const GHOSTING = { enabled: true };
     const chatOf = () => ['a', 'b', 'c', 'd', 'e', 'f'].map(mes => ({ mes, is_user: false }));
+    /** The newest pass record, on the message at this place in the chat: the boundary. */
+    const boundaryAt = chatIndex => ({ chatIndex });
 
     beforeEach(() => {
         globalThis.window = {};
         messageReadCheckOf.mockReset();
         messageReadCheckAsItStands.mockReset();
+        getWorldInfoSettings.mockReturnValue({});
     });
 
-    it('takes the messages the collection in use has read out of the prompt, and changes no chat message', () => {
+    it('takes the messages up to the boundary that the collection in use has read out of the prompt, and changes no chat message', () => {
         const chat = chatOf();
         getContext.mockReturnValue({ chat });
         readMessagesAre(chat.slice(0, 4));
         const prompt = promptOf(chat);
-        expect(applyGhosting(prompt, GHOSTING, IN_USE)).toEqual({ takenOutCount: 4, charsRemoved: 4 });
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(3))).toEqual({ takenOutCount: 4, charsRemoved: 4 });
         expect(prompt.map(message => message.mes)).toEqual(['e', 'f']);
         expect(chat.map(message => message.mes)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
         expect(messageReadCheckOf).toHaveBeenCalledWith('k');
     });
 
+    it('takes nothing out with no pass record, however much was read', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        const prompt = promptOf(chat);
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, null)).toEqual({ takenOutCount: 0, charsRemoved: 0 });
+        expect(prompt).toHaveLength(6);
+        expect(globalThis.window.VectFox_LastGhost).toMatchObject({ takenOutCount: 0 });
+    });
+
+    it('takes nothing out while VectFox is off', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        const prompt = promptOf(chat);
+        expect(applyGhosting(prompt, { enabled: false }, IN_USE, null, boundaryAt(5))).toEqual({ takenOutCount: 0, charsRemoved: 0 });
+        expect(prompt).toHaveLength(6);
+    });
+
+    it('stops at the boundary: messages read after it, by a pass still running or a manual run, stay until a commit moves it', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        const prompt = promptOf(chat);
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(2))).toEqual({ takenOutCount: 3, charsRemoved: 3 });
+        expect(prompt.map(message => message.mes)).toEqual(['d', 'e', 'f']);
+    });
+
+    it('keeps no message verbatim, but never takes out the latest one', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        const prompt = promptOf(chat);
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(5))).toEqual({ takenOutCount: 5, charsRemoved: 5 });
+        expect(prompt.map(message => message.mes)).toEqual(['f']);
+    });
+
+    it('keeps the messages World Info scans, so its keywords still fire', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        getWorldInfoSettings.mockReturnValue({ world_info_depth: 3 });
+        const prompt = promptOf(chat);
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(5)).takenOutCount).toBe(3);
+        expect(prompt.map(message => message.mes)).toEqual(['d', 'e', 'f']);
+    });
+
+    it('takes nothing out while World Info could scan the whole chat', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        getWorldInfoSettings.mockReturnValue({ world_info_min_activations: 1, world_info_min_activations_depth_max: 0 });
+        expect(applyGhosting(promptOf(chat), GHOSTING, IN_USE, null, boundaryAt(5)).takenOutCount).toBe(0);
+    });
+
     it('takes nothing out while the collection in use is paused, or none is in use, asking what was read of none', () => {
         const paused = { ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } };
-        expect(applyGhosting(promptOf(chatOf()), GHOSTING, paused)).toEqual({ takenOutCount: 0, charsRemoved: 0 });
+        expect(applyGhosting(promptOf(chatOf()), GHOSTING, paused, null, boundaryAt(5))).toEqual({ takenOutCount: 0, charsRemoved: 0 });
         const none = { collection: null, reason: 'none-in-use', collections: [{ registryKey: 'k' }], lockedElsewhere: [] };
-        expect(applyGhosting(promptOf(chatOf()), GHOSTING, none)).toEqual({ takenOutCount: 0, charsRemoved: 0 });
+        expect(applyGhosting(promptOf(chatOf()), GHOSTING, none, null, boundaryAt(5))).toEqual({ takenOutCount: 0, charsRemoved: 0 });
         expect(messageReadCheckOf).not.toHaveBeenCalled();
     });
 
@@ -380,7 +454,7 @@ describe('applyGhosting and the collection in use', () => {
         readMessagesAre([...chat, { mes: 'g', is_user: false }]);
         getContext.mockReturnValue({ chat });
         const prompt = promptOf(chat);
-        expect(applyGhosting(prompt, GHOSTING, IN_USE)).toEqual({ takenOutCount: 5, charsRemoved: 5 });
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(5))).toEqual({ takenOutCount: 5, charsRemoved: 5 });
         expect(prompt.map(message => message.mes)).toEqual(['f']);
     });
 
@@ -391,7 +465,7 @@ describe('applyGhosting and the collection in use', () => {
         chat[2].mes = 'c, edited';
         getContext.mockReturnValue({ chat });
         const prompt = promptOf(chat);
-        expect(applyGhosting(prompt, GHOSTING, IN_USE)).toEqual({ takenOutCount: 4, charsRemoved: 4 });
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(5))).toEqual({ takenOutCount: 4, charsRemoved: 4 });
         expect(prompt.map(message => message.mes)).toEqual(['c, edited', 'f']);
     });
 
@@ -411,47 +485,53 @@ describe('applyGhosting and the collection in use', () => {
         messageReadCheckOf.mockReturnValue(hash => readHashes.has(hash));
         getContext.mockReturnValue({ chat });
         const prompt = promptOf(chat);
-        expect(applyGhosting(prompt, GHOSTING, IN_USE).takenOutCount).toBe(4);
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, null, boundaryAt(5)).takenOutCount).toBe(4);
         expect(prompt.map(message => message.mes)).toEqual(['e', 'f']);
     });
 
-    it('goes by which messages were read when the reply step took it, so a window read while the recap was built stays', () => {
+    it('goes by which messages were read when the reply step took it, so a window read while a pass runs stays', () => {
         const chat = chatOf();
         getContext.mockReturnValue({ chat });
         readMessagesAre(chat.slice(0, 2));
-        const readBeforeRecap = messagesReadForGhosting(GHOSTING, IN_USE);
+        const readBeforeThePass = messagesReadForGhosting(GHOSTING, IN_USE);
         expect(messageReadCheckAsItStands).toHaveBeenCalledWith('k');
-        // Auto-sync reads c and d while the recap is built.
+        // A pass reads c and d meanwhile, and the record on the newest message says it committed them.
         readMessagesAre(chat.slice(0, 4));
         const prompt = promptOf(chat);
-        expect(applyGhosting(prompt, GHOSTING, IN_USE, readBeforeRecap)).toEqual({ takenOutCount: 2, charsRemoved: 2 });
+        expect(applyGhosting(prompt, GHOSTING, IN_USE, readBeforeThePass, boundaryAt(3))).toEqual({ takenOutCount: 2, charsRemoved: 2 });
         expect(prompt.map(message => message.mes)).toEqual(['c', 'd', 'e', 'f']);
     });
 
-    it('takes which messages were read of no collection while ghosting is off, paused or with none in use', () => {
-        expect(messagesReadForGhosting({ ...GHOSTING, eventbase_ghost_enabled: false }, IN_USE)).toBeNull();
-        expect(messagesReadForGhosting({ ...GHOSTING, summarizer_injection_enabled: false }, IN_USE)).toBeNull();
+    it('takes which messages were read of no collection while VectFox is off, the collection in use is paused, or none is in use', () => {
+        expect(messagesReadForGhosting({ enabled: false }, IN_USE)).toBeNull();
         expect(messagesReadForGhosting(GHOSTING, { ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } })).toBeNull();
         expect(messagesReadForGhosting(GHOSTING, { collection: null, reason: 'none-in-use', collections: [], lockedElsewhere: [] })).toBeNull();
         expect(messageReadCheckAsItStands).not.toHaveBeenCalled();
     });
+
+    it('publishes how many messages it took out, for the AutoSync page\'s readout', () => {
+        const chat = chatOf();
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        applyGhosting(promptOf(chat), GHOSTING, IN_USE, null, boundaryAt(5));
+        expect(globalThis.window.VectFox_LastGhost).toMatchObject({ takenOutCount: 5, charsRemoved: 5, approxTokens: 1 });
+    });
 });
 
 describe('loadMessagesReadForGhosting', () => {
-    const GHOSTING = { eventbase_ghost_enabled: true, summarizer_injection_enabled: true, eventbase_ghost_keep_recent: 1 };
+    const GHOSTING = { enabled: true };
 
     beforeEach(() => {
         loadEventWindows.mockReset().mockResolvedValue({ isRead: true });
     });
 
-    it('lists the windows the events of the collection in use show, while ghosting is on', async () => {
+    it('lists the windows the events of the collection in use show, while VectFox is on', async () => {
         await loadGhostingReads(GHOSTING, IN_USE);
         expect(loadEventWindows).toHaveBeenCalledWith('k', GHOSTING);
     });
 
-    it('lists nothing while ghosting or Summarizer Injection is off, or the collection in use is paused, or none is in use', async () => {
-        await loadGhostingReads({ ...GHOSTING, eventbase_ghost_enabled: false }, IN_USE);
-        await loadGhostingReads({ ...GHOSTING, summarizer_injection_enabled: false }, IN_USE);
+    it('lists nothing while VectFox is off, or the collection in use is paused, or none is in use', async () => {
+        await loadGhostingReads({ enabled: false }, IN_USE);
         await loadGhostingReads(GHOSTING, { ...IN_USE, collection: { ...IN_USE.collection, isPaused: true } });
         await loadGhostingReads(GHOSTING, { collection: null, reason: 'none-in-use', collections: [], lockedElsewhere: [] });
         expect(loadEventWindows).not.toHaveBeenCalled();
@@ -487,7 +567,7 @@ describe('loadMessagesReadForGhosting', () => {
 // EventBase reads the story, each summary as the messages it stands for, and ghosting keeps every summary where it is
 // while it takes the read messages around it out of the prompt.
 describe('applyGhosting beside a summarizer that registered a message source', () => {
-    const GHOSTING = { eventbase_ghost_enabled: true, summarizer_injection_enabled: true, eventbase_ghost_keep_recent: 1 };
+    const GHOSTING = { enabled: true };
     const say = mes => ({ mes, is_user: false });
     const summaryOf = (mes, originals) => ({ mes, is_user: false, stands: originals });
     // Ghosts a prompt copy of the chat, SillyTavern's unless one is given, EventBase having read the story's first
@@ -495,11 +575,13 @@ describe('applyGhosting beside a summarizer that registered a message source', (
     const ghost = (chat, readCount, { isToolCallingOn = false, prompt = promptOf(chat, isToolCallingOn) } = {}) => {
         getContext.mockReturnValue({ chat, isToolCallingSupported: () => isToolCallingOn });
         readStoryFirst(readCount);
-        return { result: applyGhosting(prompt, GHOSTING, IN_USE), texts: prompt.map(message => message.mes) };
+        // The newest pass record sits on the chat's last message, so everything read is committed.
+        return { result: applyGhosting(prompt, GHOSTING, IN_USE, null, { chatIndex: chat.length - 1 }), texts: prompt.map(message => message.mes) };
     };
 
     beforeEach(() => {
         globalThis.window = {};
+        getWorldInfoSettings.mockReturnValue({});
         setMessageSource(message => (message.stands ? { owner: 'Lantern Summaries', originals: message.stands } : null));
     });
 
@@ -576,87 +658,50 @@ describe('applyGhosting beside a summarizer that registered a message source', (
     });
 });
 
-describe('applyGhosting in batches', () => {
+describe('Ghosting between passes', () => {
     const messagesOf = count => Array.from({ length: count }, (_, i) => ({ mes: `m${i}`, is_user: i % 2 === 0 }));
-    const ghosting = batchSize => ({ eventbase_ghost_enabled: true, summarizer_injection_enabled: true, eventbase_ghost_keep_recent: 10, eventbase_ghost_batch_size: batchSize });
-    // Ghosts SillyTavern's prompt copy of a chat of `count` messages whose first `readCount` EventBase has read, and
-    // returns its texts and how many messages were taken out.
-    const ghost = (count, readCount, settings) => {
-        getContext.mockReturnValue({ chat: messagesOf(count) });
-        readMessagesAre(messagesOf(readCount));
-        const prompt = promptOf(messagesOf(count));
-        const result = applyGhosting(prompt, settings, IN_USE);
-        return { result, texts: prompt.map(message => message.mes), takenOut: count - prompt.length };
+    // Ghosts SillyTavern's prompt copy of a chat of `count` messages, every message read, the newest pass record on
+    // the message at `boundary`, and returns the prompt's texts.
+    const ghost = (count, boundary) => {
+        const chat = messagesOf(count);
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat);
+        const prompt = promptOf(chat);
+        applyGhosting(prompt, { enabled: true }, IN_USE, null, { chatIndex: boundary });
+        return prompt.map(message => message.mes);
     };
-    // 25 turns from a chat of 12 messages, each adding a message and its reply, every message in memory. Each turn
-    // gives the prompt as sent and how many messages were taken out.
-    const replay = batchSize => Array.from({ length: 25 }, (_, turn) => {
-        const count = 12 + 2 * (turn + 1);
-        const { texts, takenOut } = ghost(count, count, ghosting(batchSize));
-        return { sent: texts.join('\n'), takenOut };
-    });
-    const turnsStartingWithTheLast = turns => turns.slice(1).filter((turn, i) => turn.sent.startsWith(turns[i].sent)).length;
-    // The readout applyGhosting publishes on the page's global.
-    const lastGhost = () => globalThis.window.VectFox_LastGhost;
 
     beforeEach(() => {
         globalThis.window = {};
+        getWorldInfoSettings.mockReturnValue({});
         messageReadCheckOf.mockReset();
     });
 
-    it('keeps the whole last prompt at the start of the next one between moves, and moves in whole batches', () => {
-        const turns = replay(10);
-        // 24 turns follow the first, and the boundary moves on 5 of them (at 10, 20, 30, 40 and 50 messages).
-        expect(turnsStartingWithTheLast(turns)).toBe(19);
-        for (const turn of turns) expect(turn.takenOut % 10).toBe(0);
-    });
-
-    it('moves the boundary every turn at batch size 1', () => {
-        expect(turnsStartingWithTheLast(replay(1))).toBe(0);
-    });
-
-    it('snaps the boundary down, and says how many messages stay verbatim and how many until the next batch', () => {
-        const { result, texts } = ghost(25, 25, ghosting(10));
-        // The rolling boundary is 15 (25 messages, 10 kept), so 10 go and 15 stay.
-        expect(result).toEqual({ takenOutCount: 10, charsRemoved: 20 });
-        expect(texts).toEqual(messagesOf(25).slice(10).map(message => message.mes));
-        expect(lastGhost()).toMatchObject({ batchSize: 10, keptVerbatimCount: 15, messagesUntilNextBatch: 5 });
-    });
-
-    it('takes nothing out until a whole batch can go', () => {
-        const { result } = ghost(19, 19, ghosting(10));
-        expect(result.takenOutCount).toBe(0);
-        expect(lastGhost()).toMatchObject({ keptVerbatimCount: 19, messagesUntilNextBatch: 1 });
-    });
-
-    it('never takes out a message EventBase has not read', () => {
-        // EventBase read 27 messages, fewer than the rolling boundary (30), which snaps down to 20.
-        const { result, texts } = ghost(40, 27, ghosting(10));
-        expect(result.takenOutCount).toBe(20);
-        expect(texts).toEqual(messagesOf(40).slice(20).map(message => message.mes));
-    });
-
-    it('gives no batch readout while World Info could scan the whole chat, nor at batch size 1', () => {
-        getWorldInfoSettings.mockReturnValueOnce({ world_info_min_activations: 1, world_info_min_activations_depth_max: 0 });
-        expect(ghost(30, 30, ghosting(10)).result.takenOutCount).toBe(0);
-        expect(lastGhost()).toMatchObject({ keptVerbatimCount: null, messagesUntilNextBatch: null });
-        expect(ghost(30, 30, ghosting(1)).result.takenOutCount).toBe(20);
-        expect(lastGhost()).toMatchObject({ batchSize: 1, keptVerbatimCount: null, messagesUntilNextBatch: null });
-    });
-
-    it('moves the boundary every turn when the batch size is missing or unreadable', () => {
-        for (const batchSize of [0, -5, Number.NaN, 'abc', undefined]) {
-            expect(ghost(25, 25, ghosting(batchSize)).result.takenOutCount, String(batchSize)).toBe(15);
-            expect(lastGhost().batchSize).toBe(1);
+    it('keeps the start of the prompt the same, turn after turn, until a commit moves the boundary', () => {
+        // 25 turns from a chat of 12 messages, each adding a message and its reply, all read, the boundary at 9: the
+        // prompt always opens at message 10.
+        for (let turn = 0; turn < 25; turn++) {
+            const count = 12 + 2 * (turn + 1);
+            expect(ghost(count, 9)[0], `turn ${turn}`).toBe('m10');
         }
+        // A commit moves it, and the prompt opens later.
+        expect(ghost(62, 41)[0]).toBe('m42');
+    });
+
+    it('never takes out a message past what EventBase has read, whatever the boundary says', () => {
+        const chat = messagesOf(40);
+        getContext.mockReturnValue({ chat });
+        readMessagesAre(chat.slice(0, 27));
+        const prompt = promptOf(chat);
+        applyGhosting(prompt, { enabled: true }, IN_USE, null, { chatIndex: 35 });
+        expect(prompt.map(message => message.mes)).toEqual(messagesOf(40).slice(27).map(message => message.mes));
     });
 });
 
-// The reply step runs the injection in a timed run (runWithinTimeLimit): its listing is a step of it, and one that
-// settles after the run ended leaves the slot as the reply step emptied it, as the reply went without it (GitHub
-// issue #28).
-describe('runSummarizerInjection in its timed run', () => {
-    const RUN = { name: 'Summarizer read', contextLabel: 'Summarizer', sourceName: 'recent event summaries', timeLimitMs: 15000 };
+// The reply step does not run the recap: a pass builds it when it commits, in a timed run when one is given. Its listing
+// is a step of it, and one that settles after the run ended builds nothing, as the pass went on without it (GitHub issue #28).
+describe('buildSummarizerInjection in a timed run', () => {
+    const RUN = { name: 'Recap read', contextLabel: 'Recap', sourceName: 'recent event summaries', timeLimitMs: 15000 };
 
     beforeEach(() => {
         vi.useFakeTimers();
@@ -667,44 +712,45 @@ describe('runSummarizerInjection in its timed run', () => {
         vi.useRealTimers();
     });
 
-    it('cancels its listing at the time limit, says which step was running, and injects nothing when the listing answers later', async () => {
+    it('cancels its listing at the time limit, says which step was running, and builds nothing when the listing answers later', async () => {
         let settleRead;
         let listingSignal;
         mocks.listChunks.mockImplementation((_collectionId, _settings, { signal }) => {
             listingSignal = signal;
             return new Promise(resolve => { settleRead = resolve; });
         });
-        let injection;
-        const reply = runWithinTimeLimit(run => (injection = runSummarizerInjection(SETTINGS(), IN_USE, run)), RUN);
+        let building;
+        const bound = runWithinTimeLimit(run => (building = buildSummarizerInjection(SETTINGS(), IN_USE, run)), RUN);
 
         await vi.advanceTimersByTimeAsync(15000);
-        await reply;
+        await bound;
         expect(listingSignal.aborted).toBe(true);
         settleRead({ items: [ev(2, 'The duel at the mill')] });
 
-        await expect(injection).rejects.toBeInstanceOf(RunEndedError);
+        await expect(building).rejects.toBeInstanceOf(RunEndedError);
         expect(mocks.setExtensionPrompt).not.toHaveBeenCalled();
         expect(globalThis.toastr.error).toHaveBeenCalledTimes(1);
-        expect(globalThis.toastr.error.mock.calls[0][0]).toContain('Summarizer read stopped at its 15.0 s limit while listing the chat\'s events on Qdrant was still running.');
+        expect(globalThis.toastr.error.mock.calls[0][0]).toContain('Recap read stopped at its 15.0 s limit while listing the chat\'s events on Qdrant was still running.');
     });
 
-    it('injects what it read inside its time limit', async () => {
+    it('builds what it read inside its time limit', async () => {
         mocks.listChunks.mockResolvedValue({ items: [ev(2, 'The duel at the mill')] });
-        let injection;
-        await runWithinTimeLimit(run => (injection = runSummarizerInjection(SETTINGS(), IN_USE, run)), RUN);
+        let building;
+        await runWithinTimeLimit(run => (building = buildSummarizerInjection(SETTINGS(), IN_USE, run)), RUN);
 
-        expect(await injection).toEqual({ injected: 1 });
-        expect(lastInjected()[1]).toContain('The duel at the mill');
+        const out = await building;
+        expect(out.count).toBe(1);
+        expect(out.text).toContain('The duel at the mill');
         expect(globalThis.toastr.error).not.toHaveBeenCalled();
     });
 
-    it('ends its run when the listing fails, injecting nothing, and says which step failed', async () => {
+    it('says which step failed when the listing fails, and answers that it failed', async () => {
         mocks.listChunks.mockRejectedValue(new Error('Qdrant answered 500'));
+        let building;
+        await runWithinTimeLimit(run => (building = buildSummarizerInjection(SETTINGS(), IN_USE, run)), RUN);
 
-        await runWithinTimeLimit(run => runSummarizerInjection(SETTINGS(), IN_USE, run), RUN);
-
-        expect(mocks.setExtensionPrompt).not.toHaveBeenCalled();
+        expect(await building).toMatchObject({ count: 0, text: '', reason: 'listchunks-error', error: 'Qdrant answered 500' });
         expect(globalThis.toastr.error).toHaveBeenCalledTimes(1);
-        expect(globalThis.toastr.error.mock.calls[0][0]).toContain('Summarizer read stopped, as listing the chat\'s events on Qdrant failed: Qdrant answered 500.');
+        expect(globalThis.toastr.error.mock.calls[0][0]).toContain('Recap read stopped, as listing the chat\'s events on Qdrant failed: Qdrant answered 500.');
     });
 });

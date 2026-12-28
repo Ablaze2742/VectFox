@@ -773,22 +773,6 @@ async function runOpenChat(signal, { startFromMessage, endAtMessage, parallelWin
 }
 
 /**
- * Run the open chat's catch-up without the dialog, as Resume does: the auto-sync switch calls it when a chat it turns
- * on has messages EventBase has not read. Resolves when the run ends; the progress panel shows it.
- *
- * @returns {Promise<{ran: boolean, reason?: string}>}
- */
-export async function backfillCurrentChatWithProgress() {
-    if (activeRun) {
-        toastr.info('A vectorization is already running', 'VectFox');
-        return { ran: false, reason: 'busy' };
-    }
-    const windowSize = windowSizeKeptBy(registryKeyOfRun({ type: 'current' }, extension_settings.vectfox || {}));
-    await runEventBaseBackfill({ source: null, startFromMessage: 1, parallelWindows: 1, resetCaches: false, windowSize });
-    return { ran: true };
-}
-
-/**
  * Whether a read of the open chat without the dialog may go ahead, as Sync chat checks it before it counts: no run
  * going, a chat open, and a collection in use, asked for while none of the chat's is locked to it. A chat with nothing
  * stored yet opens Vectorize Content instead, since a first read takes the dialog's choices, and the question's New

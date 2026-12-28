@@ -51,7 +51,7 @@ Why is it always the right memories? Because SillyTavern finishes the Quick Repl
 
 A swipe or a regenerate sends no new message, so the Quick Reply doesn't run again. That's fine. The variable still holds the memories for your last message, and that's the same message the AI is answering again.
 
-Two things keep running on their own switches. Summarizer Injection still sends the latest events, where the Injection card says. And ghosting still takes out the messages EventBase has read, since the memories stand in for them. With this setup, it's the memories in your Author's Note that stand in for them... so keep the Quick Reply on while ghosting is on.
+Two things keep running with VectFox on. The top block, the rolling summary and the recap, still goes in, where the Injection card says. And ghosting still takes out the messages a memory pass committed, since the memories stand in for them. With this setup, it's the memories in your Author's Note that stand in for them... so keep the Quick Reply on, as ghosting takes messages out.
 
 ## /vf-search
 
@@ -97,7 +97,7 @@ It also takes SillyTavern's usual `return=` choices, like `toast-text` or `conso
 
 Where the open chat stands, the same as the AutoSync page shows it. Typed alone, it shows one line in a toast:
 
-> VectFox is on. Collection in use: Mira's tavern, auto-sync on. Chat: 412 messages, read: 410, not read: 2, failed windows: 0. Up to date. The latest turn waits to settle.
+> VectFox is on. Collection in use: Mira's tavern. Chat: 412 messages, read: 410, not read: 2, failed windows: 0. Last prompt: 58% of the room. Last pass: 36 messages. Up to date. The latest turn waits to settle.
 
 `return=object` gives a script the same thing as JSON, and `return=pipe` gives it the line as text.
 
@@ -106,18 +106,20 @@ Where the open chat stands, the same as the AutoSync page shows it. Typed alone,
 | `isVectFoxOn` | `true` or `false` |
 | `state` | Where the chat stands, one of the words below |
 | `collectionName` | The collection in use |
-| `isAutoSyncOn` | Whether auto-sync is on for it |
+| `isAutoSyncPaused` | Whether its passes are paused, after the provider rejected the model. Resume is on the AutoSync page |
 | `messageCount` | The chat's messages, as EventBase counts them |
 | `readMessageCount` | How many EventBase has read |
 | `unreadMessageCount` | How many it hasn't |
 | `failedWindowCount` | Windows that failed, which the next read tries again |
+| `lastFullness` | How full the last reply's prompt was, from `0` to `1` (the share of the room SillyTavern leaves for it), `null` before a reply was measured |
+| `lastPassMessageCount` | How many messages the last memory pass took out of the prompt, `null` before a pass |
 
 The `state` is one of these:
 
 - `no-chat`: no chat is open.
 - `not-vectorized`: nothing is stored for this chat yet.
 - `none-in-use`: the chat has collections, but none of them is in use here.
-- `behind`: messages are waiting to be read.
+- `behind`: messages are waiting for the next memory pass, as they do between passes.
 - `up-to-date`: EventBase has read everything it can.
 - `read-past-chat-end`: EventBase read further than the chat goes now, like after you deleted messages.
 - `paused`: VectFox is off, so EventBase reads nothing. The counts are what it knew last.
@@ -140,7 +142,7 @@ Here's one that does that. Run it on each AI message (**Execute on AI message**)
 
 `/vf-enable [return=…] [on|off|toggle]`
 
-Turns VectFox on or off, the same as the master switch on the Action page. Off takes every VectFox block out of the prompt at once and stops auto-sync. On does again what it skipped while it was off.
+Turns VectFox on or off, the same as the master switch on the Action page. Off takes every VectFox block out of the prompt at once and stops the memory passes. On does again what it skipped while it was off.
 
 ```
 /vf-enable off

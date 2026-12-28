@@ -98,7 +98,7 @@ const STATE_LINES = Object.freeze({
     'no-chat': 'No chat open.',
     'not-vectorized': 'Not vectorized yet.',
     'none-in-use': 'None of its collections is in use here.',
-    behind: 'Behind.',
+    behind: 'Messages wait for the next pass.',
     'up-to-date': 'Up to date.',
     'read-past-chat-end': 'EventBase read further than the chat now goes.',
     paused: 'Paused while VectFox is off.',
@@ -106,14 +106,15 @@ const STATE_LINES = Object.freeze({
 
 /**
  * Where the open chat stands, as /vf-status gives it: whether VectFox is on, the state in the AutoSync page's words,
- * and with a collection in use, its name, whether auto-sync is on for it, the chat's messages, how many EventBase has
- * read, how many it has not and how many windows failed; each of those null without one.
- * @param {{isVectFoxOn: boolean, status: {state: string, collectionName?: string, isAutoSyncOn?: boolean,
- *   chatMessageCount?: number, readMessageCount?: number|null, unfinishedWindowCount?: number}}} read - status: from
- *   getChatAutoSyncStatus
- * @returns {{isVectFoxOn: boolean, state: string, collectionName: string|null, isAutoSyncOn: boolean|null,
+ * and with a collection in use, its name, whether its auto-sync is paused, the chat's messages, how many EventBase has
+ * read, how many it has not, how many windows failed, how full the last reply's prompt was (a share of 1) and how
+ * many messages the last pass committed; each of those null without one, or before it is known.
+ * @param {{isVectFoxOn: boolean, status: {state: string, collectionName?: string, isAutoSyncPaused?: boolean,
+ *   chatMessageCount?: number, readMessageCount?: number|null, unfinishedWindowCount?: number,
+ *   lastFullness?: number|null, lastPassMessageCount?: number|null}}} read - status: from getChatAutoSyncStatus
+ * @returns {{isVectFoxOn: boolean, state: string, collectionName: string|null, isAutoSyncPaused: boolean|null,
  *   messageCount: number|null, readMessageCount: number|null, unreadMessageCount: number|null,
- *   failedWindowCount: number|null}}
+ *   failedWindowCount: number|null, lastFullness: number|null, lastPassMessageCount: number|null}}
  */
 export function chatStatusOf({ isVectFoxOn, status }) {
     const hasCollectionInUse = typeof status.chatMessageCount === 'number';
@@ -125,11 +126,13 @@ export function chatStatusOf({ isVectFoxOn, status }) {
         isVectFoxOn,
         state,
         collectionName: hasCollectionInUse ? status.collectionName ?? null : null,
-        isAutoSyncOn: hasCollectionInUse ? status.isAutoSyncOn === true : null,
+        isAutoSyncPaused: hasCollectionInUse ? status.isAutoSyncPaused === true : null,
         messageCount: hasCollectionInUse ? status.chatMessageCount : null,
         readMessageCount,
         unreadMessageCount: readMessageCount === null ? null : Math.max(0, status.chatMessageCount - readMessageCount),
         failedWindowCount: hasCollectionInUse ? status.unfinishedWindowCount ?? 0 : null,
+        lastFullness: hasCollectionInUse && typeof status.lastFullness === 'number' ? status.lastFullness : null,
+        lastPassMessageCount: hasCollectionInUse && typeof status.lastPassMessageCount === 'number' ? status.lastPassMessageCount : null,
     };
 }
 
@@ -142,11 +145,13 @@ export function chatStatusOf({ isVectFoxOn, status }) {
 export function chatStatusText(chatStatus) {
     const parts = [enabledText(chatStatus.isVectFoxOn)];
     if (chatStatus.messageCount !== null) {
-        parts.push(`Collection in use: ${chatStatus.collectionName ?? 'unnamed'}, auto-sync ${chatStatus.isAutoSyncOn ? 'on' : 'off'}.`);
+        parts.push(`Collection in use: ${chatStatus.collectionName ?? 'unnamed'}${chatStatus.isAutoSyncPaused ? ', auto-sync paused' : ''}.`);
         const read = chatStatus.readMessageCount === null
             ? 'read: not known yet'
             : `read: ${chatStatus.readMessageCount}, not read: ${chatStatus.unreadMessageCount}`;
         parts.push(`Chat: ${chatStatus.messageCount} messages, ${read}, failed windows: ${chatStatus.failedWindowCount}.`);
+        if (chatStatus.lastFullness !== null) parts.push(`Last prompt: ${Math.round(chatStatus.lastFullness * 100)}% of the room.`);
+        if (chatStatus.lastPassMessageCount !== null) parts.push(`Last pass: ${chatStatus.lastPassMessageCount} messages.`);
     }
     parts.push(STATE_LINES[chatStatus.state] ?? chatStatus.state);
     if (chatStatus.state === 'up-to-date' && chatStatus.unreadMessageCount > 0) parts.push('The latest turn waits to settle.');
